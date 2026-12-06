@@ -1,0 +1,90 @@
+"""LangGraph routing functions — decide which node to execute next.
+
+Receive GraphState objects directly (typed StateGraph).
+"""
+
+from app.graph.state import GraphState
+
+
+def route_after_input(state: GraphState) -> str:
+    if state.error:
+        return "end"
+    return "data_analyst"
+
+
+def route_after_requirement(state: GraphState) -> str:
+    if state.error:
+        return "end"
+    if state.clarification_needed:
+        return "clarification"
+    # Check capabilities - if not checked yet, check them
+    if not state.capability_check:
+        return "capability_check"
+    # If capability check exists and failed, route to unsupported
+    if state.capability_check and not state.capability_check.supported:
+        return "unsupported_request"
+    return "planner"
+
+
+def route_after_capability_check(state: GraphState) -> str:
+    if state.error:
+        return "end"
+    if state.capability_check and not state.capability_check.supported:
+        return "unsupported_request"
+    return "planner"
+
+
+def route_after_planner(state: GraphState) -> str:
+    if state.error:
+        return "end"
+    if state.approval_required:
+        return "approval"
+    return "generator"
+
+
+def route_after_approval(state: GraphState) -> str:
+    if state.error:
+        return "end"
+    if state.user_approved is True:
+        return "generator"
+    if state.user_approved is False:
+        return "planner"
+    return "approval_wait"
+
+
+def route_after_generation(state: GraphState) -> str:
+    if state.error and not state.generation:
+        return "evaluation"
+    if state.generation_error:
+        return "evaluation"
+    return "evaluation"
+
+
+def route_after_evaluation(state: GraphState) -> str:
+    if state.error:
+        return "end"
+    eval_result = state.evaluation
+    if not eval_result:
+        return "end"
+
+    # Hard stop at max iterations
+    if state.iteration >= state.max_iterations:
+        return "finalize_with_warnings"
+
+    if eval_result.critical_failures:
+        return "refinement"
+
+    if eval_result.target_requirements_met and eval_result.quality_acceptable:
+        return "privacy"
+
+    return "refinement"
+
+
+def route_after_refinement(state: GraphState) -> str:
+    if state.error:
+        return "end"
+    return "planner"
+
+
+def route_after_privacy(state: GraphState) -> str:
+    return "report"

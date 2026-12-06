@@ -1,0 +1,9 @@
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+uploads/
+synthetic_data/
+hotel_booking_output.json
+modified_employee_dataset.json
