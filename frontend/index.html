@@ -631,7 +631,7 @@
 <div id="toast" class="toast hidden"></div>
 
 <script>
-const API_BASE = "http://localhost:8000";
+const API_BASE = window.location.origin.startsWith('http') ? window.location.origin : "http://127.0.0.1:8000";
 let sessionId = null;
 let datasetId = null;
 let datasetPath = null;
@@ -681,7 +681,7 @@ function showToast(msg) {
 // Auto Session Initialization
 async function initSession() {
   try {
-    const res = await fetch(`${API_BASE}/sessions/`, {
+    const res = await fetch(`${API_BASE}/sessions`, {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({user_id: 'engineer_user', title: 'Synthetic Data Workspace'})
@@ -1083,6 +1083,16 @@ async function submitInterrupt(approved) {
 
 // Render Results & Metrics
 function renderFinalResults(report) {
+  if (report.decision === 'UNSUPPORTED') {
+    document.getElementById('kpi-quality').textContent = 'N/A';
+    document.getElementById('kpi-schema').textContent = 'Unsupported';
+    document.getElementById('kpi-rows').textContent = '0 rows';
+    document.getElementById('kpi-privacy').textContent = 'Skipped';
+    document.getElementById('report-raw-json').textContent = JSON.stringify(report, null, 2);
+    addAgentMessage(`⚠️ **Unsupported Request (${report.requested_capability || 'capability limit'})**\n- **Reason:** ${report.reason || 'This request is outside supported single-table generation capabilities.'}\n- **Suggestion:** ${report.suggested_alternative || 'Please submit a single-table generation request.'}`);
+    return;
+  }
+
   const gen = report.generation || {};
   const evalResult = report.evaluation || {};
 

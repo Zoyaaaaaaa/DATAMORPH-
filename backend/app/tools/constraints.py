@@ -89,7 +89,10 @@ def extract_explicit_columns(text: str) -> Tuple[List[str], bool]:
                     break
                 if re.match(r"^\d+\.\s+[A-Z][a-z]+\s+[a-z]+", stripped):
                     break
-                m_item = re.match(r"^(?:[-*•]+|\d+[.)])\s*`?([a-zA-Z][a-zA-Z0-9_ ]{1,35})`?\s*$", stripped)
+                m_item = re.match(
+                    r"^(?:[-*•]+|\d+[.)])\s*`?([a-zA-Z][a-zA-Z0-9_ ]{1,35}?)`?(?:\s*\([^)]*\))?\s*$",
+                    stripped,
+                )
                 if m_item:
                     col = _clean_col_name(m_item.group(1))
                     if col and col not in collected:

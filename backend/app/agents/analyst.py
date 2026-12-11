@@ -102,8 +102,11 @@ class DataAnalystAgent(BaseAgent):
         self.record_log(state, "Starting dataset analysis")
         if not state.dataset_path:
             self.record_log(state, "No dataset path provided; extracting schema from prompt")
+            from app.tools.constraints import extract_explicit_columns
+
+            explicit_cols, _ = extract_explicit_columns(state.user_request)
             inferred_cols, is_strict = self._infer_columns_from_text(state.user_request)
-            if not is_strict:
+            if not is_strict and not explicit_cols:
                 llm_cols = await self._llm_infer_schema(state)
                 if llm_cols:
                     inferred_cols = llm_cols
