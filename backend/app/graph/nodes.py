@@ -199,9 +199,11 @@ async def node_refinement(state: GraphState) -> GraphState:
     state.iteration += 1
     eval_result = state.evaluation
     if eval_result and eval_result.refinement_suggestions:
-        state.user_request += "\nRefinement needed: " + "; ".join(
-            eval_result.refinement_suggestions
-        )
+        # Store refinement suggestions separately, don't append to user_request
+        # This prevents the constraint parser from re-parsing refinement messages
+        if not hasattr(state, "refinement_history"):
+            state.refinement_history = []
+        state.refinement_history.extend(eval_result.refinement_suggestions)
         state.plan = None
         state.plan_validated = False
         state.next_agent = "planner"

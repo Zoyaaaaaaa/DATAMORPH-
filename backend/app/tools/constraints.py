@@ -70,7 +70,8 @@ def extract_explicit_columns(text: str) -> Tuple[List[str], bool]:
             after_colon = ""
             if ":" in line:
                 after_colon = line.split(":", 1)[1].strip()
-            if after_colon and "," in after_colon:
+            # Skip if this is an "one of" list (e.g., "Room type must be one of Standard, Deluxe, Suite")
+            if after_colon and "," in after_colon and not re.search(r"\b(?:one\s+of|must\s+be\s+one|allowed\s+values)\b", line_lower:=line.lower()):
                 inline_cols = [_clean_col_name(c) for c in after_colon.split(",")]
                 inline_cols = [c for c in inline_cols if c and len(c) <= 35]
                 if len(inline_cols) >= 2:
@@ -103,16 +104,20 @@ def extract_explicit_columns(text: str) -> Tuple[List[str], bool]:
                 return collected, True
 
     # 2. Inline phrase: e.g. "with age, gender, blood pressure, cholesterol, condition, status"
+    # Skip if this is an "one of" list (e.g., "must be one of Standard, Deluxe, Suite")
     inline_match = re.search(
         r"(?:columns|fields|schema|including|with)\s*[:=]?\s*([a-zA-Z0-9_,\s]+?)(?:\.|\n|$)",
         text,
         re.IGNORECASE,
     )
     if inline_match:
-        raw_cols = [_clean_col_name(c) for c in inline_match.group(1).split(",")]
-        raw_cols = [c for c in raw_cols if c and len(c) <= 35]
-        if len(raw_cols) >= 3:
-            return raw_cols, False
+        # Extract the matched text and check if it's an "one of" list
+        matched_text = inline_match.group(0).lower()
+        if not re.search(r"\b(?:one\s+of|must\s+be\s+one|allowed\s+values)\b", matched_text):
+            raw_cols = [_clean_col_name(c) for c in inline_match.group(1).split(",")]
+            raw_cols = [c for c in raw_cols if c and len(c) <= 35]
+            if len(raw_cols) >= 3:
+                return raw_cols, False
 
     return [], False
 
@@ -126,7 +131,11 @@ def _is_int_token(s: str) -> bool:
 
 
 def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[str, Any]]:
-    """Parse per-field business rules and global constraints from prompt text."""
+    """Parse per-field business rules and global constraints from prompt text.
+
+    Constraints are only applied to columns that are explicitly mentioned
+    in the context of that constraint.
+    """
     constraints: Dict[str, Dict[str, Any]] = {}
     if not text:
         return constraints
@@ -155,6 +164,7 @@ def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[s
         line_lower = line.lower()
 
         # Find column(s) explicitly mentioned on this line
+        # Use word boundary matching to avoid partial matches
         matched_cols = [c for c in known_cols if re.search(rf"\b{re.escape(c.lower())}\b", line_lower)]
         if not matched_cols:
             matched_cols = [
@@ -171,6 +181,7 @@ def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[s
 
         for col in matched_cols:
             fc = constraints.setdefault(col, {})
+            col_pat = r"[ _]+".join(re.escape(part) for part in col.lower().split("_"))
 
             if "unique" in line_lower or "no duplicate" in line_lower:
                 fc["unique"] = True
@@ -206,36 +217,39 @@ def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[s
                     fc["allowed_values"] = vals
 
             # 3. Date range e.g. "between 2026-09-01 and 2026-12-31"
+            # Apply if column name appears in the same line with the date range
             m_date = re.search(
                 r"(?:between|from)\s+(\d{4}-\d{2}-\d{2})\s+(?:and|to|-)\s+(\d{4}-\d{2}-\d{2})",
                 line,
                 re.IGNORECASE,
             )
             if m_date:
-                fc["date_min"] = m_date.group(1)
-                fc["date_max"] = m_date.group(2)
+                if re.search(rf"\b{col_pat}\b", line_lower):
+                    fc["date_min"] = m_date.group(1)
+                    fc["date_max"] = m_date.group(2)
                 continue
 
             # 4. Numeric range e.g. "between 1 and 6" or "between 2000 and 100000"
+            # Strip ISO dates first so YYYY-MM-DD literals are not misparsed as num1-num2
+            line_no_dates = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", "", line)
             m_num = re.search(
                 r"(?:between|from)\s+([\d,]+(?:\.\d+)?)\s+(?:and|to|-)\s+([\d,]+(?:\.\d+)?)",
-                line,
+                line_no_dates,
                 re.IGNORECASE,
             )
             if not m_num:
                 m_num = re.search(
                     r"\b(\d[\d,]*(?:\.\d+)?)\s*[-–]\s*(\d[\d,]*(?:\.\d+)?)\b",
-                    line,
+                    line_no_dates,
                 )
             if m_num:
-                lo_s, hi_s = m_num.group(1), m_num.group(2)
-                lo, hi = _parse_num(lo_s), _parse_num(hi_s)
-                if lo > hi:
-                    lo, hi = hi, lo
-                is_int = _is_int_token(lo_s) and _is_int_token(hi_s)
-                fc["min"] = int(lo) if is_int else lo
-                fc["max"] = int(hi) if is_int else hi
-                fc["is_int"] = is_int
+                if re.search(rf"\b{col_pat}\b", line_lower):
+                    lo_s, hi_s = m_num.group(1), m_num.group(2)
+                    lo, hi = _parse_num(lo_s), _parse_num(hi_s)
+                    is_int = _is_int_token(lo_s) and _is_int_token(hi_s)
+                    fc["min"] = int(lo) if is_int else lo
+                    fc["max"] = int(hi) if is_int else hi
+                    fc["is_int"] = is_int
 
     if global_no_dup_id:
         for col in known_cols:
@@ -254,16 +268,20 @@ def extract_cross_column_rules(text: str, columns: List[str]) -> List[Dict[str, 
     cols_lower = {c.lower(): c for c in columns}
 
     op_patterns = [
-        (r"must\s+be\s+(?:strictly\s+)?(?:after|later\s+than|greater\s+than)\b|>", ">"),
-        (r"must\s+be\s+(?:strictly\s+)?(?:before|earlier\s+than|less\s+than)\b|<", "<"),
-        (r"must\s+be\s+(?:on\s+or\s+after|greater\s+than\s+or\s+equal\s+to|at\s+least)\b|>=", ">="),
-        (r"must\s+be\s+(?:on\s+or\s+before|less\s+than\s+or\s+equal\s+to|at\s+most)\b|<=", "<="),
+        (r"must\s+be\s+(?:strictly\s+)?(?:after|later\s+than|greater\s+than)\b", ">"),
+        (r"must\s+be\s+(?:strictly\s+)?(?:before|earlier\s+than|less\s+than)\b", "<"),
+        (r"must\s+be\s+(?:on\s+or\s+after|greater\s+than\s+or\s+equal\s+to|at\s+least)\b", ">="),
+        (r"must\s+be\s+(?:on\s+or\s+before|less\s+than\s+or\s+equal\s+to|at\s+most)\b", "<="),
     ]
 
     for raw_line in text.splitlines():
         line = raw_line.strip().lower()
         if not line:
             continue
+        # Skip lines that look like refinement messages or error reports
+        if re.search(r"\b(?:refinement|violation|error|failed)\b", line):
+            continue
+
         # Find ordered column mentions on this line
         mentions: List[Tuple[int, str]] = []
         for cl, orig in cols_lower.items():
@@ -275,8 +293,13 @@ def extract_cross_column_rules(text: str, columns: List[str]) -> List[Dict[str, 
         if len(mentions) >= 2:
             left_col = mentions[0][1]
             right_col = mentions[1][1]
+            # Check if the ordering keyword appears between the two column mentions
+            left_pos = mentions[0][0]
+            right_pos = mentions[1][0]
+            between_text = line[left_pos:right_pos]
+
             for pat, op in op_patterns:
-                if re.search(pat, line):
+                if re.search(pat, between_text):
                     rule = {"left": left_col, "op": op, "right": right_col}
                     if rule not in rules:
                         rules.append(rule)

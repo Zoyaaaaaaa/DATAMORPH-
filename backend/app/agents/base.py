@@ -59,7 +59,10 @@ class BaseAgent:
         fallback: Any,
         state: Any = None,
     ) -> Any:
-        """Invoke the LLM with structured output and LangSmith tracing."""
+        """Invoke the LLM with structured output.
+
+        LangSmith tracing is enabled globally via environment variables in main.py.
+        """
         if self.llm is None:
             self.record_log(state, "LLM not configured; using deterministic fallback.")
             return fallback
@@ -78,25 +81,13 @@ class BaseAgent:
             try:
                 start_time = time.time()
 
-                # Wrap in LangSmith trace
-                from langchain_core.tracers.context import tracing_v2_enabled
+                structured_llm = client.with_structured_output(schema)
+                result = await asyncio.wait_for(structured_llm.ainvoke(messages), timeout=12.0)
 
-                with tracing_v2_enabled(project_name=settings.LANGCHAIN_PROJECT) as cb:
-                    cb.metadata = {
-                        "agent_name": self.name,
-                        "schema": schema.__name__,
-                        "session_id": state.session_id if state else "unknown",
-                        "model": model_name,
-                    }
-                    cb.tags = [self.name, "structured_output", schema.__name__]
-
-                    structured_llm = client.with_structured_output(schema)
-                    result = await asyncio.wait_for(structured_llm.ainvoke(messages), timeout=12.0)
-
-                    # Log latency
-                    latency_ms = (time.time() - start_time) * 1000
-                    self.record_log(state, f"LLM ({model_name}) succeeded for {schema.__name__} in {latency_ms:.2f}ms")
-                    return result
+                # Log latency and model used
+                latency_ms = (time.time() - start_time) * 1000
+                self.record_log(state, f"LLM ({model_name}) succeeded for {schema.__name__} in {latency_ms:.2f}ms")
+                return result
 
             except Exception as exc:  # noqa: BLE001
                 last_err = str(exc).splitlines()[0][:180] if str(exc) else type(exc).__name__
@@ -112,7 +103,10 @@ class BaseAgent:
         fallback: str = "",
         state: Any = None,
     ) -> str:
-        """Invoke the LLM for plain text with LangSmith tracing."""
+        """Invoke the LLM for plain text.
+
+        LangSmith tracing is enabled globally via environment variables in main.py.
+        """
         if self.llm is None:
             return fallback
 
@@ -130,31 +124,20 @@ class BaseAgent:
             try:
                 start_time = time.time()
 
-                # Wrap in LangSmith trace
-                from langchain_core.tracers.context import tracing_v2_enabled
+                result = await asyncio.wait_for(client.ainvoke(messages), timeout=15.0)
 
-                with tracing_v2_enabled(project_name=settings.LANGCHAIN_PROJECT) as cb:
-                    cb.metadata = {
-                        "agent_name": self.name,
-                        "session_id": state.session_id if state else "unknown",
-                        "model": model_name,
-                    }
-                    cb.tags = [self.name, "text_output"]
+                # Log latency and model used
+                latency_ms = (time.time() - start_time) * 1000
+                self.record_log(state, f"LLM ({model_name}) text call succeeded in {latency_ms:.2f}ms")
 
-                    result = await asyncio.wait_for(client.ainvoke(messages), timeout=15.0)
-
-                    # Log latency
-                    latency_ms = (time.time() - start_time) * 1000
-                    self.record_log(state, f"LLM ({model_name}) text call succeeded in {latency_ms:.2f}ms")
-
-                    content = result.content if hasattr(result, "content") else result
-                    if isinstance(content, list):
-                        parts = [
-                            b.get("text", "") if isinstance(b, dict) else str(b)
-                            for b in content
-                        ]
-                        return "\n".join(p for p in parts if p)
-                    return str(content)
+                content = result.content if hasattr(result, "content") else result
+                if isinstance(content, list):
+                    parts = [
+                        b.get("text", "") if isinstance(b, dict) else str(b)
+                        for b in content
+                    ]
+                    return "\n".join(p for p in parts if p)
+                return str(content)
 
             except Exception as exc:  # noqa: BLE001
                 last_err = str(exc).splitlines()[0][:180] if str(exc) else type(exc).__name__

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class ColumnProfile(BaseModel):
@@ -49,6 +49,70 @@ class GenerationRequirement(BaseModel):
     semantic_hints: Dict[str, List[str]] = Field(default_factory=dict)
     ambiguities: List[str] = Field(default_factory=list)
     clarification_questions: List[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_field_constraints(self) -> "GenerationRequirement":
+        """Validate field constraints for logical consistency.
+
+        Rejects impossible specs such as:
+        - min > max for numeric ranges
+        - date_min > date_max for date ranges
+        - negative target_rows
+        """
+        for col, fc in self.field_constraints.items():
+            # Validate numeric ranges
+            if "min" in fc and "max" in fc:
+                min_val: Optional[float] = None
+                max_val: Optional[float] = None
+                try:
+                    min_val = float(fc["min"])
+                    max_val = float(fc["max"])
+                except (ValueError, TypeError):
+                    min_val = None
+                    max_val = None
+                if min_val is not None and max_val is not None and min_val > max_val:
+                    raise ValueError(
+                        f"Column '{col}': min ({min_val}) cannot be greater than max ({max_val})"
+                    )
+
+            # Validate date ranges
+            if fc.get("date_min") and fc.get("date_max"):
+                from datetime import datetime
+                min_date: Optional[datetime] = None
+                max_date: Optional[datetime] = None
+                try:
+                    min_date = datetime.strptime(fc["date_min"], "%Y-%m-%d")
+                    max_date = datetime.strptime(fc["date_max"], "%Y-%m-%d")
+                except ValueError:
+                    min_date = None
+                    max_date = None
+                if min_date is not None and max_date is not None and min_date > max_date:
+                    raise ValueError(
+                        f"Column '{col}': date_min ({fc['date_min']}) cannot be after date_max ({fc['date_max']})"
+                    )
+
+        # Validate cross-column rules for direct self-contradictions
+        seen_pairs: dict[tuple[str, str], str] = {}
+        inverse = {">": "<", "<": ">", ">=": "<=", "<=": ">="}
+        for rule in self.cross_column_rules:
+            left = rule.get("left")
+            right = rule.get("right")
+            op = rule.get("op")
+            if not left or not right or not op:
+                continue
+            if left == right and op in (">", "<"):
+                raise ValueError(f"Impossible cross-column rule: '{left} {op} {right}'")
+            if (left, right) in seen_pairs and seen_pairs[(left, right)] == inverse.get(op):
+                raise ValueError(f"Contradictory cross-column rules on '{left}' and '{right}'")
+            if (right, left) in seen_pairs and seen_pairs[(right, left)] == op:
+                raise ValueError(f"Contradictory cross-column rules on '{left}' and '{right}'")
+            seen_pairs[(left, right)] = op
+
+        # Validate target_rows
+        if self.target_rows is not None and self.target_rows < 0:
+            raise ValueError(f"target_rows ({self.target_rows}) cannot be negative")
+
+        return self
 
 
 class GenerationPlan(BaseModel):
@@ -151,6 +215,7 @@ class GraphState(BaseModel):
 
     # Memory references
     long_term_memory: dict = Field(default_factory=dict)
+    refinement_history: List[str] = Field(default_factory=list)
 
     def model_dump_for_checkpoint(self) -> dict:
         return self.model_dump(mode="json")

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
@@ -40,12 +41,13 @@ class GenerationAgent(BaseAgent):
         try:
             if state.dataset_path and Path(state.dataset_path).exists():
                 self.record_log(state, f"Synthesizing {target_rows} rows from dataset: {state.dataset_path}")
-                gen_result = self._local_generate(
-                    dataset_path=state.dataset_path,
-                    plan=plan,
-                    target_rows=target_rows,
-                    output_dir=output_dir,
-                    state=state,
+                gen_result = await asyncio.to_thread(
+                    self._local_generate,
+                    state.dataset_path,
+                    plan,
+                    target_rows,
+                    output_dir,
+                    state,
                 )
             else:
                 self.record_log(state, "No source dataset on disk; generating pure synthetic data from prompt requirements")
@@ -63,35 +65,57 @@ class GenerationAgent(BaseAgent):
                 cross_rules = requirement.cross_column_rules if requirement else []
                 semantic_hints = requirement.semantic_hints if requirement else {}
 
-                synthetic_df = None
-                if plan.generator == "LLM" and self.llm is not None and target_rows <= 50:
-                    synthetic_df = await self._llm_generate_records(
-                        state=state,
-                        columns=cols,
-                        target_rows=target_rows,
-                        field_constraints=field_constraints,
-                    )
+                # Use chunked generation with all-or-nothing validation in a worker thread
+                self.record_log(
+                    state,
+                    f"Executing chunked deterministic generator for "
+                    f"{target_rows} rows, cols={cols}",
+                )
+                synthetic_df, chunk_logs, failure_reason = await asyncio.to_thread(
+                    self._generate_chunked_with_validation,
+                    state.user_request,
+                    target_rows,
+                    plan.random_seed or 42,
+                    cols,
+                    field_constraints,
+                    cross_rules,
+                    semantic_hints,
+                )
+                for entry in chunk_logs:
+                    self.record_log(state, entry)
 
                 if synthetic_df is None:
-                    self.record_log(
-                        state,
-                        f"Executing {plan.generator} deterministic constraint-enforced generator for "
-                        f"{target_rows} rows, cols={cols}",
-                    )
-                    synthetic_df = GenerationAgent._generate_from_scratch(
-                        user_request=state.user_request,
-                        target_rows=target_rows,
-                        random_seed=plan.random_seed or 42,
-                        columns=cols,
-                        field_constraints=field_constraints,
-                        cross_column_rules=cross_rules,
-                        semantic_hints=semantic_hints,
-                    )
+                    for stale in ("synthetic.csv", "synthetic.json"):
+                        p = output_dir / stale
+                        if p.exists():
+                            p.unlink()
+                    raise ValueError(failure_reason or "Chunked validation failed; no data published")
 
                 out_csv = output_dir / "synthetic.csv"
                 out_json = output_dir / "synthetic.json"
-                synthetic_df.to_csv(out_csv, index=False)
-                synthetic_df.to_json(out_json, orient="records", indent=2)
+                out_spec = output_dir / "generation_spec.json"
+
+                def _write_outputs() -> None:
+                    synthetic_df.to_csv(out_csv, index=False)
+                    synthetic_df.to_json(
+                        out_json,
+                        orient="records",
+                        indent=2 if len(synthetic_df) <= 50_000 else None,
+                    )
+                    spec_metadata = {
+                        "generation_id": generation_id,
+                        "random_seed": plan.random_seed or 42,
+                        "target_rows": target_rows,
+                        "columns": cols,
+                        "field_constraints": field_constraints,
+                        "cross_column_rules": cross_rules,
+                        "semantic_hints": semantic_hints,
+                        "user_request": state.user_request,
+                    }
+                    with open(out_spec, "w", encoding="utf-8") as f:
+                        json.dump(spec_metadata, f, indent=2, default=str)
+
+                await asyncio.to_thread(_write_outputs)
 
                 gen_result = GenerationResult(
                     generation_id=generation_id,
@@ -245,6 +269,85 @@ class GenerationAgent(BaseAgent):
         return df
 
     @staticmethod
+    def _generate_chunked_with_validation(
+        user_request: str,
+        target_rows: int,
+        random_seed: int,
+        columns: list[str],
+        field_constraints: Optional[Dict[str, Dict[str, Any]]] = None,
+        cross_column_rules: Optional[List[Dict[str, str]]] = None,
+        semantic_hints: Optional[Dict[str, List[str]]] = None,
+    ) -> Tuple[Optional[pd.DataFrame], List[str], Optional[str]]:
+        """Generate data in chunks with all-or-nothing validation.
+
+        Returns (df, logs, failure_reason); df is None if any chunk or combined
+        dataset fails validation (no data published).
+        """
+        from app.tools.constraints import validate_synthetic_dataframe
+
+        logs: List[str] = []
+        chunk_size = min(10_000, max(target_rows, 1))
+        num_chunks = (target_rows + chunk_size - 1) // chunk_size
+
+        all_chunks = []
+        global_row_offset = 0
+
+        for chunk_idx in range(num_chunks):
+            chunk_rows = min(chunk_size, target_rows - global_row_offset)
+            chunk_seed = random_seed + chunk_idx
+
+            logs.append(f"Generating chunk {chunk_idx + 1}/{num_chunks} ({chunk_rows} rows)")
+
+            chunk_df = GenerationAgent._generate_from_scratch(
+                user_request=user_request,
+                target_rows=chunk_rows,
+                random_seed=chunk_seed,
+                columns=columns,
+                field_constraints=field_constraints,
+                cross_column_rules=cross_column_rules,
+                semantic_hints=semantic_hints,
+                row_offset=global_row_offset,
+            )
+
+            check = validate_synthetic_dataframe(
+                chunk_df,
+                target_rows=chunk_rows,
+                required_columns=columns,
+                field_constraints=field_constraints or {},
+                cross_column_rules=cross_column_rules or [],
+            )
+
+            if not check["passed"]:
+                reason = check["critical_failures"][0] if check["critical_failures"] else "unknown validation failure"
+                logs.append(
+                    f"Chunk {chunk_idx + 1} validation FAILED. Rule: {reason}. Stopping generation - no data published."
+                )
+                return None, logs, f"Chunk {chunk_idx + 1} validation failed: {reason}"
+
+            logs.append(f"Chunk {chunk_idx + 1} validation PASSED (score: {check['score']:.2f})")
+            all_chunks.append(chunk_df)
+            global_row_offset += chunk_rows
+
+        final_df = pd.concat(all_chunks, ignore_index=True)
+
+        # Full dataset all-or-nothing check across chunk boundaries (e.g. global ID uniqueness)
+        if num_chunks > 1:
+            full_check = validate_synthetic_dataframe(
+                final_df,
+                target_rows=target_rows,
+                required_columns=columns,
+                field_constraints=field_constraints or {},
+                cross_column_rules=cross_column_rules or [],
+            )
+            if not full_check["passed"]:
+                reason = full_check["critical_failures"][0] if full_check["critical_failures"] else "cross-chunk failure"
+                logs.append(f"Cross-chunk validation FAILED. Rule: {reason}. Stopping generation - no data published.")
+                return None, logs, f"Cross-chunk validation failed: {reason}"
+
+        logs.append(f"All {num_chunks} chunks validated successfully. Total rows: {len(final_df)}")
+        return final_df, logs, None
+
+    @staticmethod
     def _generate_from_scratch(
         user_request: str,
         target_rows: int,
@@ -253,6 +356,7 @@ class GenerationAgent(BaseAgent):
         field_constraints: Optional[Dict[str, Dict[str, Any]]] = None,
         cross_column_rules: Optional[List[Dict[str, str]]] = None,
         semantic_hints: Optional[Dict[str, List[str]]] = None,
+        row_offset: int = 0,
     ) -> pd.DataFrame:
         rng = np.random.default_rng(random_seed or 42)
         req_lower = (user_request or "").lower()
@@ -278,7 +382,7 @@ class GenerationAgent(BaseAgent):
             # 1. Explicit constraint-driven generation takes highest priority
             if fc.get("id_prefix"):
                 width = int(fc.get("id_width", 3))
-                data[col] = [f"{fc['id_prefix']}{i+1:0{width}d}" for i in range(target_rows)]
+                data[col] = [f"{fc['id_prefix']}{row_offset + i + 1:0{width}d}" for i in range(target_rows)]
                 continue
 
             if fc.get("allowed_values"):
@@ -301,7 +405,8 @@ class GenerationAgent(BaseAgent):
                 continue
 
             # 2. LLM-provided semantic entity pool for domain columns (e.g. hotel_name, airline, etc.)
-            if col in hints_map and len(hints_map[col]) >= 2:
+            # Skip ID columns to ensure uniqueness
+            if col in hints_map and len(hints_map[col]) >= 2 and "id" not in col_l:
                 pool = hints_map[col]
                 data[col] = rng.choice(pool, size=target_rows, replace=(target_rows > len(pool)))
                 continue
@@ -309,7 +414,7 @@ class GenerationAgent(BaseAgent):
             # 3. Domain-aware defaults when no explicit constraint/hint was specified
             if "id" in col_l or col_l in ("code", "key", "number"):
                 prefix = col.upper().replace("_ID", "").replace("ID", "") or "ID"
-                data[col] = [f"{prefix}-{i+1:04d}" for i in range(target_rows)]
+                data[col] = [f"{prefix}-{row_offset + i + 1:04d}" for i in range(target_rows)]
 
             elif col_l == "age":
                 data[col] = rng.integers(18, 75, size=target_rows)
@@ -328,7 +433,7 @@ class GenerationAgent(BaseAgent):
 
             # Email
             elif "email" in col_l:
-                data[col] = [f"user_{i+1}@example.com" for i in range(target_rows)]
+                data[col] = [f"user_{row_offset + i + 1}@example.com" for i in range(target_rows)]
 
             # Gender / Sex
             elif "gender" in col_l or "sex" in col_l:
@@ -422,9 +527,12 @@ class GenerationAgent(BaseAgent):
             elif "status" in col_l:
                 data[col] = rng.choice(["Active", "Pending", "Completed", "Cancelled"], size=target_rows, p=[0.60, 0.20, 0.15, 0.05])
 
-            # Dates
+            # Dates - use field_constraints if available
             elif "date" in col_l:
-                data[col] = GenerationAgent._sample_dates(rng, "2020-01-01", "2026-12-01", target_rows)
+                fc = fc_map.get(col, {})
+                date_min = fc.get("date_min", "2020-01-01")
+                date_max = fc.get("date_max", "2026-12-31")
+                data[col] = GenerationAgent._sample_dates(rng, date_min, date_max, target_rows)
 
             # Numeric or Integer Fallback
             else:
@@ -432,47 +540,122 @@ class GenerationAgent(BaseAgent):
 
         df = pd.DataFrame(data, columns=columns)
 
-        # 4. Enforce cross-column ordering rules (e.g. check_out_date > check_in_date)
+        # 4. Enforce cross-column ordering rules (dates and numerics, any domain)
         for rule in cross_rules:
             left = rule.get("left")
             right = rule.get("right")
             op = rule.get("op", ">")
-            if left in df.columns and right in df.columns:
-                if "date" in left.lower() or "date" in right.lower():
-                    r_dates = pd.to_datetime(df[right], errors="coerce")
-                    if not r_dates.isna().any():
-                        nights = rng.integers(1, 10, size=target_rows)
-                        if op in (">", ">="):
-                            df[left] = [
-                                (rd + pd.Timedelta(days=int(n))).strftime("%Y-%m-%d")
-                                for rd, n in zip(r_dates, nights)
-                            ]
-                        elif op in ("<", "<="):
-                            df[left] = [
-                                (rd - pd.Timedelta(days=int(n))).strftime("%Y-%m-%d")
-                                for rd, n in zip(r_dates, nights)
-                            ]
+            if not left or not right or left not in df.columns or right not in df.columns:
+                continue
+
+            l_dt = pd.to_datetime(df[left], errors="coerce")
+            r_dt = pd.to_datetime(df[right], errors="coerce")
+            is_date_pair = (
+                ("date" in left.lower() or "date" in right.lower() or "time" in left.lower() or "time" in right.lower())
+                and not l_dt.isna().any()
+                and not r_dt.isna().any()
+            )
+            if is_date_pair:
+                if "nights" in df.columns:
+                    nights = np.maximum(pd.to_numeric(df["nights"], errors="coerce").fillna(1).astype(int).values, 1 if op == ">" else 0)
+                else:
+                    nights_fc = fc_map.get("nights", {})
+                    n_min = max(int(nights_fc.get("min", 1)), 1 if op == ">" else 0)
+                    n_max = max(int(nights_fc.get("max", 14)), n_min)
+                    nights = rng.integers(n_min, n_max + 1, size=target_rows)
+
+                left_fc = fc_map.get(left, {})
+                right_fc = fc_map.get(right, {})
+                left_min = pd.to_datetime(left_fc.get("date_min", "1970-01-01"))
+                left_max = pd.to_datetime(left_fc.get("date_max", "2099-12-31"))
+                right_min = pd.to_datetime(right_fc.get("date_min", "1970-01-01"))
+                right_max = pd.to_datetime(right_fc.get("date_max", "2099-12-31"))
+
+                new_left_dates: List[str] = []
+                new_right_dates: List[str] = []
+                for rd, n in zip(r_dt, nights):
+                    if op in (">", ">="):
+                        step = max(int(n), 1 if op == ">" else 0)
+                        if op == ">" and rd >= left_max and right_min < left_max:
+                            rd = max(right_min, left_max - pd.Timedelta(days=1))
+                        cand = rd + pd.Timedelta(days=step)
+                        cand = min(max(cand, left_min), left_max)
+                        if op == ">" and cand <= rd and rd < left_max:
+                            cand = rd + pd.Timedelta(days=1)
+                    else:
+                        step = max(int(n), 1 if op == "<" else 0)
+                        if op == "<" and rd <= left_min and right_max > left_min:
+                            rd = min(right_max, left_min + pd.Timedelta(days=1))
+                        cand = rd - pd.Timedelta(days=step)
+                        cand = min(max(cand, left_min), left_max)
+                        if op == "<" and cand >= rd and rd > left_min:
+                            cand = rd - pd.Timedelta(days=1)
+                    new_left_dates.append(cand.strftime("%Y-%m-%d"))
+                    new_right_dates.append(rd.strftime("%Y-%m-%d"))
+
+                df[left] = new_left_dates
+                df[right] = new_right_dates
+            else:
+                l_num = pd.to_numeric(df[left], errors="coerce")
+                r_num = pd.to_numeric(df[right], errors="coerce")
+                if not l_num.isna().any() and not r_num.isna().any():
+                    left_fc = fc_map.get(left, {})
+                    is_int_l = left_fc.get("is_int", pd.api.types.is_integer_dtype(df[left]))
+                    lo_b = left_fc.get("min")
+                    hi_b = left_fc.get("max")
+                    adjusted = []
+                    for lv, rv in zip(l_num, r_num):
+                        val = float(lv)
+                        rval = float(rv)
+                        delta = 1.0 if is_int_l else max(abs(rval) * 0.05, 0.01)
+                        if op == ">" and val <= rval:
+                            val = rval + delta
+                        elif op == ">=" and val < rval:
+                            val = rval
+                        elif op == "<" and val >= rval:
+                            val = rval - delta
+                        elif op == "<=" and val > rval:
+                            val = rval
+                        if lo_b is not None:
+                            val = max(val, float(lo_b))
+                        if hi_b is not None:
+                            val = min(val, float(hi_b))
+                        adjusted.append(int(round(val)) if is_int_l else round(val, 2))
+                    df[left] = adjusted
 
         # 5. Realistic correlation pass (e.g. room_type + stay length -> total_amount within bounds)
         if "room_type" in df.columns and "total_amount" in df.columns:
-            rate_map = {
-                "standard": (2500, 5000),
-                "deluxe": (5500, 9500),
-                "suite": (11000, 18000),
-                "presidential": (22000, 45000),
-            }
             amt_fc = fc_map.get("total_amount", {})
             lo_b = float(amt_fc.get("min", 2000))
             hi_b = float(amt_fc.get("max", 100000))
             is_int_amt = amt_fc.get("is_int", True)
-            nights_arr = np.ones(target_rows, dtype=int)
-            if "check_in_date" in df.columns and "check_out_date" in df.columns:
+
+            # Scale rate ranges to fit within the constraint bounds
+            # Assume max 14 nights for scaling
+            max_nights = 14
+            rate_map = {
+                "standard": (lo_b / max_nights, lo_b * 2 / max_nights),
+                "deluxe": (lo_b * 2 / max_nights, lo_b * 4 / max_nights),
+                "suite": (lo_b * 4 / max_nights, lo_b * 7 / max_nights),
+                "presidential": (lo_b * 7 / max_nights, hi_b / max_nights),
+            }
+
+            # Use nights column if available, otherwise calculate from dates
+            if "nights" in df.columns:
+                nights_arr = df["nights"].values
+            elif "check_in_date" in df.columns and "check_out_date" in df.columns:
                 d_in = pd.to_datetime(df["check_in_date"])
                 d_out = pd.to_datetime(df["check_out_date"])
                 nights_arr = np.maximum((d_out - d_in).dt.days.values, 1)
+            else:
+                nights_fc = fc_map.get("nights", {})
+                n_min = int(nights_fc.get("min", 1))
+                n_max = int(nights_fc.get("max", 14))
+                nights_arr = rng.integers(n_min, n_max + 1, size=target_rows)
+
             correlated = []
             for rt, n_stay in zip(df["room_type"], nights_arr):
-                r_lo, r_hi = rate_map.get(str(rt).lower(), (3000, 10000))
+                r_lo, r_hi = rate_map.get(str(rt).lower(), (lo_b / max_nights, hi_b / max_nights))
                 val = float(rng.uniform(r_lo, r_hi)) * int(n_stay)
                 val = min(max(val, lo_b), hi_b)
                 correlated.append(int(round(val)) if is_int_amt else round(val, 2))
@@ -480,6 +663,9 @@ class GenerationAgent(BaseAgent):
 
         return df
 
+    # DEPRECATED: LLM should not write rows directly.
+    # LLM role: write specs and small value lists. Code role: make the data.
+    # This method is kept for reference but not called in the main flow.
     async def _llm_generate_records(
         self,
         state: GraphState,
@@ -487,7 +673,10 @@ class GenerationAgent(BaseAgent):
         target_rows: int,
         field_constraints: Dict[str, Dict[str, Any]],
     ) -> Optional[pd.DataFrame]:
-        """Try synthesizing records via LLM for arbitrary domains, strictly validated."""
+        """DEPRECATED: Try synthesizing records via LLM for arbitrary domains, strictly validated.
+
+        This method is no longer used. LLM should write specs and value lists, not rows.
+        """
         from app.tools.constraints import validate_synthetic_dataframe
 
         sys_prompt = (

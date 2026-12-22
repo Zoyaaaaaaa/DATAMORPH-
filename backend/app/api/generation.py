@@ -9,12 +9,11 @@ from uuid import uuid4
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse, FileResponse
 from pydantic import BaseModel
 
 from app.config import settings
-from app.graph.workflow import build_graph_in_memory
 from app.graph.state import GraphState
 from app.api.datasets import _datasets
 from app.tools.profiling import local_inspect_dataset
@@ -66,7 +65,8 @@ async def _resolve_dataset_path(dataset_id: Optional[str]) -> Optional[str]:
 
 
 @router.post("/start", response_model=GenerationStartResponse)
-async def start_generation(payload: GenerationStartRequest):
+async def start_generation(payload: GenerationStartRequest, request: Request):
+    """Start generation and return job_id immediately. Generation runs in background."""
     start_time = time.time()
     try:
         import re
@@ -126,52 +126,42 @@ async def start_generation(payload: GenerationStartRequest):
         if payload.target_rows:
             state.max_iterations = 5
 
-        graph = build_graph_in_memory()
+        # Use shared graph from app.state (built once at startup)
+        graph = request.app.state.graph
         config = {"configurable": {"thread_id": payload.session_id}}
 
-        final_state = None
-        async for event in graph.astream(
-            state.model_dump(mode="json"), config=config, stream_mode="values"
-        ):
-            final_state = event
-
-        status = "running"
-        if (final_state or {}).get("completed"):
-            status = "completed"
-        elif (final_state or {}).get("error"):
-            status = "failed"
-
-        interrupting = (final_state or {}).get("next_agent") in ("approval", "clarification")
-        interrupt_reason = (final_state or {}).get("next_agent") if interrupting else None
-
+        # Initialize job as pending, run in background
         job = {
-            "status": status,
+            "status": "pending",
             "graph": graph,
             "config": config,
-            "state": final_state or state.model_dump(mode="json"),
+            "state": state.model_dump(mode="json"),
             "session_id": payload.session_id,
-            "current_node": (final_state or {}).get("next_agent", "end"),
-            "interrupting": interrupting,
-            "interrupt_reason": interrupt_reason,
-            "final_report": (final_state or {}).get("final_report"),
-            "error": (final_state or {}).get("error"),
+            "current_node": "start",
+            "interrupting": False,
+            "interrupt_reason": None,
+            "final_report": None,
+            "error": None,
         }
         _jobs[job_id] = job
         _job_events[job_id] = asyncio.Event()
-        _job_events[job_id].set()
+
+        # Run graph execution in background task
+        asyncio.create_task(_run_graph_background(job_id))
 
         # Log API latency
         api_latency_ms = (time.time() - start_time) * 1000
         print(f"[API Latency] generation/start: {api_latency_ms:.2f}ms")
 
-        return GenerationStartResponse(job_id=job_id, status=job["status"])
+        return GenerationStartResponse(job_id=job_id, status="pending")
     except Exception as exc:  # noqa: BLE001
         import traceback
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(exc))
 
 
-async def _run_graph(job_id: str):
+async def _run_graph_background(job_id: str):
+    """Run graph execution in background using ainvoke (not astream)."""
     job = _jobs.get(job_id)
     if not job:
         return
@@ -180,23 +170,36 @@ async def _run_graph(job_id: str):
     state = GraphState(**job["state"])
 
     try:
-        async for event in graph.astream(
-            state.model_dump(mode="json"), config=config, stream_mode="values"
-        ):
-            job["state"] = event
-            job["current_node"] = event.get("next_agent", "end")
-            job["status"] = "running"
-            if event.get("next_agent") in ("approval", "clarification"):
-                job["interrupting"] = True
-                job["interrupt_reason"] = event.get("next_agent")
-                _job_events[job_id].set()
-                return
-            _job_events[job_id].set()
+        job["status"] = "running"
+        job["current_node"] = "running"
+        _job_events[job_id].set()
 
-        job["status"] = "completed"
-        job["interrupting"] = False
-        final_state = GraphState(**event)
-        job["final_report"] = final_state.final_report
+        # Use ainvoke instead of astream for the main execution
+        final_state_dict = await graph.ainvoke(
+            state.model_dump(mode="json"),
+            config=config,
+        )
+
+        job["state"] = final_state_dict
+        job["current_node"] = final_state_dict.get("next_agent", "end")
+
+        # Check for interrupts
+        if final_state_dict.get("next_agent") in ("approval", "clarification"):
+            job["interrupting"] = True
+            job["interrupt_reason"] = final_state_dict.get("next_agent")
+            job["status"] = "interrupted"
+        elif final_state_dict.get("completed"):
+            job["status"] = "completed"
+            job["interrupting"] = False
+            final_state = GraphState(**final_state_dict)
+            job["final_report"] = final_state.final_report
+        elif final_state_dict.get("error"):
+            job["status"] = "failed"
+            job["error"] = final_state_dict.get("error")
+        else:
+            job["status"] = "completed"
+            job["interrupting"] = False
+
         _job_events[job_id].set()
 
     except Exception as exc:  # noqa: BLE001
@@ -259,10 +262,15 @@ async def submit_clarification(payload: ClarificationSubmit):
         raise HTTPException(status_code=404, detail="Job not found")
     state_dict = job.get("state") or {}
     state_dict["user_clarification_answer"] = payload.answer
-    state_dict["interrupting"] = False
+    state_dict["user_request"] = f"{state_dict.get('user_request', '')}\nClarification: {payload.answer}".strip()
+    state_dict["clarification_needed"] = False
+    state_dict["clarification_questions"] = []
     job["state"] = state_dict
     job["interrupting"] = False
+    job["interrupt_reason"] = None
+    job["status"] = "running"
     _job_events[payload.job_id].set()
+    asyncio.create_task(_run_graph_background(payload.job_id))
     return {"status": "clarification_submitted"}
 
 
@@ -273,10 +281,17 @@ async def submit_approval(payload: ApprovalSubmit):
         raise HTTPException(status_code=404, detail="Job not found")
     state_dict = job.get("state") or {}
     state_dict["user_approved"] = payload.approved
-    state_dict["interrupting"] = False
     job["state"] = state_dict
     job["interrupting"] = False
+    job["interrupt_reason"] = None
+    if not payload.approved:
+        job["status"] = "failed"
+        job["error"] = "Generation plan rejected by user."
+        _job_events[payload.job_id].set()
+        return {"status": "approval_rejected"}
+    job["status"] = "running"
     _job_events[payload.job_id].set()
+    asyncio.create_task(_run_graph_background(payload.job_id))
     return {"status": "approval_submitted"}
 
 

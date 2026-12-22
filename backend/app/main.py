@@ -11,6 +11,7 @@ from pathlib import Path
 
 from app.api import sessions, datasets, generation, evaluations, validation
 from app.config import settings
+from app.graph.workflow import build_graph_in_memory
 
 # Enable LangSmith tracing globally
 if settings.LANGCHAIN_TRACING_V2 and settings.LANGCHAIN_API_KEY:
@@ -28,7 +29,13 @@ logging.basicConfig(
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Build graph once at startup for reuse across requests
+    app.state.graph = build_graph_in_memory()
+    logging.info("LangGraph built and cached in app.state")
     yield
+    # Cleanup if needed
+    if hasattr(app.state, "graph"):
+        del app.state.graph
 
 
 app = FastAPI(
