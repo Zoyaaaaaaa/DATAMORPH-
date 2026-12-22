@@ -74,15 +74,18 @@ def route_after_evaluation(state: GraphState) -> str:
         or state.generation_error
         or (state.generation and state.generation.status == "failed")
     ):
-        return "finalize_with_warnings"
+        # Still run privacy evaluation before finalizing for safety audit
+        return "privacy"
 
     if eval_result.critical_failures:
-        return "refinement"
+        # Run privacy before refinement/finalize to audit any PII even in low-quality data
+        return "privacy"
 
     if eval_result.target_requirements_met and eval_result.quality_acceptable:
         return "privacy"
 
-    return "refinement"
+    # Always route to privacy for safety audit, regardless of quality
+    return "privacy"
 
 
 def route_after_refinement(state: GraphState) -> str:
@@ -92,4 +95,19 @@ def route_after_refinement(state: GraphState) -> str:
 
 
 def route_after_privacy(state: GraphState) -> str:
+    """After privacy evaluation, route to report or finalize based on evaluation decision."""
+    eval_result = state.evaluation
+    if not eval_result:
+        return "report"
+
+    # If evaluation had critical failures or max iterations reached, finalize with warnings
+    if (
+        state.iteration >= state.max_iterations
+        or eval_result.decision == "fail"
+        or state.generation_error
+        or (state.generation and state.generation.status == "failed")
+        or eval_result.critical_failures
+    ):
+        return "finalize_with_warnings"
+
     return "report"

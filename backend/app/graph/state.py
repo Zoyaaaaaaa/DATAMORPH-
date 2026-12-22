@@ -46,6 +46,7 @@ class GenerationRequirement(BaseModel):
     required_columns: List[str] = Field(default_factory=list)
     field_constraints: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
     cross_column_rules: List[Dict[str, str]] = Field(default_factory=list)
+    paired_constraints: List[Dict[str, Any]] = Field(default_factory=list)
     semantic_hints: Dict[str, List[str]] = Field(default_factory=dict)
     ambiguities: List[str] = Field(default_factory=list)
     clarification_questions: List[str] = Field(default_factory=list)
@@ -147,6 +148,7 @@ class EvaluationResult(BaseModel):
     critical_failures: List[str] = Field(default_factory=list)
     target_requirements_met: bool = False
     privacy_pass: bool = False
+    privacy_evaluation: Dict[str, Any] = Field(default_factory=dict)
     refinement_suggestions: List[str] = Field(default_factory=list)
     decision: Literal["pass", "refine", "fail", "needs_human_review", "unsupported"] = "pass"
 
@@ -212,6 +214,7 @@ class GraphState(BaseModel):
     completed: bool = False
     final_report: Optional[dict] = None
     execution_logs: List[str] = Field(default_factory=list)
+    nodes_executed: List[str] = Field(default_factory=list)
 
     # Memory references
     long_term_memory: dict = Field(default_factory=dict)

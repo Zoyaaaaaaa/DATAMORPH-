@@ -137,7 +137,8 @@ async def start_generation(payload: GenerationStartRequest, request: Request):
             "config": config,
             "state": state.model_dump(mode="json"),
             "session_id": payload.session_id,
-            "current_node": "start",
+            "current_node": "input_resolver",
+            "visited_nodes": [],
             "interrupting": False,
             "interrupt_reason": None,
             "final_report": None,
@@ -161,7 +162,7 @@ async def start_generation(payload: GenerationStartRequest, request: Request):
 
 
 async def _run_graph_background(job_id: str):
-    """Run graph execution in background using ainvoke (not astream)."""
+    """Run graph execution in background while streaming per-node updates."""
     job = _jobs.get(job_id)
     if not job:
         return
@@ -171,17 +172,44 @@ async def _run_graph_background(job_id: str):
 
     try:
         job["status"] = "running"
-        job["current_node"] = "running"
         _job_events[job_id].set()
 
-        # Use ainvoke instead of astream for the main execution
-        final_state_dict = await graph.ainvoke(
+        visited = list(job.get("visited_nodes") or [])
+        last_node = job.get("current_node") or "input_resolver"
+
+        # Stream node-level updates so status/SSE APIs reflect exact LangGraph node transitions
+        async for chunk in graph.astream(
             state.model_dump(mode="json"),
             config=config,
+            stream_mode="updates",
+        ):
+            if isinstance(chunk, dict):
+                for node_name, node_update in chunk.items():
+                    if node_name.startswith("__"):
+                        continue
+                    last_node = node_name
+                    if node_name not in visited:
+                        visited.append(node_name)
+                    job["current_node"] = node_name
+                    job["visited_nodes"] = list(visited)
+                    if isinstance(node_update, dict) and isinstance(job.get("state"), dict):
+                        job["state"].update(node_update)
+                    _job_events[job_id].set()
+
+        # Retrieve authoritative full checkpoint state from LangGraph
+        snapshot = await graph.aget_state(config)
+        final_state_dict = (
+            dict(snapshot.values)
+            if snapshot and getattr(snapshot, "values", None)
+            else dict(job["state"])
         )
+        for n in final_state_dict.get("nodes_executed") or []:
+            if n not in visited:
+                visited.append(n)
 
         job["state"] = final_state_dict
-        job["current_node"] = final_state_dict.get("next_agent", "end")
+        job["visited_nodes"] = visited
+        job["current_node"] = last_node
 
         # Check for interrupts
         if final_state_dict.get("next_agent") in ("approval", "clarification"):
@@ -225,6 +253,7 @@ async def stream_generation(job_id: str):
                 "job_id": job_id,
                 "status": job["status"],
                 "current_node": job.get("current_node"),
+                "visited_nodes": job.get("visited_nodes", []),
                 "interrupting": job.get("interrupting", False),
                 "interrupt_reason": job.get("interrupt_reason"),
                 "iteration": (job.get("state") or {}).get("iteration", 0),
@@ -245,13 +274,18 @@ async def generation_status(job_id: str):
     job = _jobs.get(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
+    state = job.get("state") or {}
+    # Include nodes_executed from state for proper workflow tracking
+    nodes_executed = state.get("nodes_executed") or job.get("visited_nodes") or []
     return {
         "job_id": job_id,
         "status": job["status"],
         "current_node": job.get("current_node"),
+        "visited_nodes": job.get("visited_nodes", []),
+        "nodes_executed": nodes_executed,
         "interrupting": job.get("interrupting", False),
         "interrupt_reason": job.get("interrupt_reason"),
-        "state": job.get("state"),
+        "state": state,
     }
 
 

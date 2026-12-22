@@ -63,6 +63,7 @@ class GenerationAgent(BaseAgent):
 
                 field_constraints = requirement.field_constraints if requirement else {}
                 cross_rules = requirement.cross_column_rules if requirement else []
+                paired_constraints = requirement.paired_constraints if requirement else []
                 semantic_hints = requirement.semantic_hints if requirement else {}
 
                 # Use chunked generation with all-or-nothing validation in a worker thread
@@ -79,6 +80,7 @@ class GenerationAgent(BaseAgent):
                     cols,
                     field_constraints,
                     cross_rules,
+                    paired_constraints,
                     semantic_hints,
                 )
                 for entry in chunk_logs:
@@ -109,6 +111,7 @@ class GenerationAgent(BaseAgent):
                         "columns": cols,
                         "field_constraints": field_constraints,
                         "cross_column_rules": cross_rules,
+                        "paired_constraints": paired_constraints,
                         "semantic_hints": semantic_hints,
                         "user_request": state.user_request,
                     }
@@ -276,6 +279,7 @@ class GenerationAgent(BaseAgent):
         columns: list[str],
         field_constraints: Optional[Dict[str, Dict[str, Any]]] = None,
         cross_column_rules: Optional[List[Dict[str, str]]] = None,
+        paired_constraints: Optional[List[Dict[str, Any]]] = None,
         semantic_hints: Optional[Dict[str, List[str]]] = None,
     ) -> Tuple[Optional[pd.DataFrame], List[str], Optional[str]]:
         """Generate data in chunks with all-or-nothing validation.
@@ -305,6 +309,7 @@ class GenerationAgent(BaseAgent):
                 columns=columns,
                 field_constraints=field_constraints,
                 cross_column_rules=cross_column_rules,
+                paired_constraints=paired_constraints,
                 semantic_hints=semantic_hints,
                 row_offset=global_row_offset,
             )
@@ -315,6 +320,7 @@ class GenerationAgent(BaseAgent):
                 required_columns=columns,
                 field_constraints=field_constraints or {},
                 cross_column_rules=cross_column_rules or [],
+                paired_constraints=paired_constraints or [],
             )
 
             if not check["passed"]:
@@ -338,6 +344,7 @@ class GenerationAgent(BaseAgent):
                 required_columns=columns,
                 field_constraints=field_constraints or {},
                 cross_column_rules=cross_column_rules or [],
+                paired_constraints=paired_constraints or [],
             )
             if not full_check["passed"]:
                 reason = full_check["critical_failures"][0] if full_check["critical_failures"] else "cross-chunk failure"
@@ -355,6 +362,7 @@ class GenerationAgent(BaseAgent):
         columns: list[str],
         field_constraints: Optional[Dict[str, Dict[str, Any]]] = None,
         cross_column_rules: Optional[List[Dict[str, str]]] = None,
+        paired_constraints: Optional[List[Dict[str, Any]]] = None,
         semantic_hints: Optional[Dict[str, List[str]]] = None,
         row_offset: int = 0,
     ) -> pd.DataFrame:
@@ -363,7 +371,29 @@ class GenerationAgent(BaseAgent):
         fc_map = field_constraints or {}
         hints_map = semantic_hints or {}
         cross_rules = cross_column_rules or []
+        paired_list = paired_constraints or []
         data: Dict[str, Any] = {}
+
+        # 0. Pre-sample any paired/dependent column groups coherently
+        for dep in paired_list:
+            dep_cols = dep.get("columns") or []
+            mapping = dep.get("mapping") or {}
+            if len(dep_cols) < 2 or not mapping:
+                continue
+            k_col, v_col = dep_cols[0], dep_cols[1]
+            if k_col not in columns or v_col not in columns:
+                continue
+            allowed_keys = (fc_map.get(k_col) or {}).get("allowed_values")
+            if allowed_keys:
+                valid_keys = [k for k in allowed_keys if k in mapping]
+                if not valid_keys:
+                    valid_keys = list(mapping.keys())
+            else:
+                valid_keys = list(mapping.keys())
+            if valid_keys:
+                chosen_keys = rng.choice(valid_keys, size=target_rows)
+                data[k_col] = list(chosen_keys)
+                data[v_col] = [mapping[str(k)] for k in chosen_keys]
 
         full_names = [
             "Aarav Sharma", "Priya Patel", "Rohan Mehta", "Ananya Iyer", "Kavya Nair",
@@ -376,6 +406,8 @@ class GenerationAgent(BaseAgent):
         entity_name_keywords = ("hotel", "company", "product", "store", "restaurant", "airline", "bank", "branch", "project", "hospital")
 
         for col in columns:
+            if col in data:
+                continue
             col_l = col.lower()
             fc = fc_map.get(col, {})
 
@@ -387,6 +419,32 @@ class GenerationAgent(BaseAgent):
 
             if fc.get("allowed_values"):
                 data[col] = rng.choice(fc["allowed_values"], size=target_rows)
+                continue
+
+            if fc.get("digit_length"):
+                n_dig = int(fc["digit_length"])
+                lo_d = 10 ** (n_dig - 1) if n_dig > 1 else 0
+                hi_d = (10 ** n_dig) - 1
+                if n_dig >= 10:
+                    lo_d = 2 * (10 ** (n_dig - 1))
+                vals = rng.integers(lo_d, hi_d + 1, size=target_rows, dtype=np.int64)
+                data[col] = [str(int(v)) for v in vals]
+                continue
+
+            if fc.get("alpha_length"):
+                n_alpha = int(fc["alpha_length"])
+                case_mode = fc.get("alpha_case", "upper")
+                if case_mode == "lower":
+                    alphabet = list("abcdefghijklmnopqrstuvwxyz")
+                elif case_mode == "upper":
+                    alphabet = list("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+                else:
+                    alphabet = list("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+                data[col] = ["".join(rng.choice(alphabet, size=n_alpha)) for _ in range(target_rows)]
+                continue
+
+            if fc.get("format_type") == "email":
+                data[col] = [f"user_{row_offset + i + 1}@example.com" for i in range(target_rows)]
                 continue
 
             if fc.get("date_min") and fc.get("date_max"):
@@ -431,9 +489,28 @@ class GenerationAgent(BaseAgent):
                     replace = target_rows > len(full_names)
                     data[col] = rng.choice(full_names, size=target_rows, replace=replace)
 
-            # Email
+            # Email / Phone / Address / ZIP fallbacks
             elif "email" in col_l:
                 data[col] = [f"user_{row_offset + i + 1}@example.com" for i in range(target_rows)]
+
+            elif "phone" in col_l or "mobile" in col_l or col_l == "tel":
+                vals = rng.integers(2000000000, 10000000000, size=target_rows, dtype=np.int64)
+                data[col] = [str(int(v)) for v in vals]
+
+            elif "address" in col_l or "street" in col_l:
+                streets = ["Oak", "Maple", "Cedar", "Pine", "Main", "Park", "Elm", "Sunset", "Lakeview"]
+                suffixes = ["St", "Ave", "Blvd", "Dr", "Ln"]
+                nums = rng.integers(100, 9999, size=target_rows)
+                st_names = rng.choice(streets, size=target_rows)
+                sfx = rng.choice(suffixes, size=target_rows)
+                data[col] = [f"{int(n)} {s} {t}" for n, s, t in zip(nums, st_names, sfx)]
+
+            elif "zip" in col_l or "postal" in col_l:
+                vals = rng.integers(10001, 100000, size=target_rows, dtype=np.int64)
+                data[col] = [str(int(v)) for v in vals]
+
+            elif col_l in ("state", "state_code"):
+                data[col] = ["".join(rng.choice(list("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), size=2)) for _ in range(target_rows)]
 
             # Gender / Sex
             elif "gender" in col_l or "sex" in col_l:
@@ -556,14 +633,6 @@ class GenerationAgent(BaseAgent):
                 and not r_dt.isna().any()
             )
             if is_date_pair:
-                if "nights" in df.columns:
-                    nights = np.maximum(pd.to_numeric(df["nights"], errors="coerce").fillna(1).astype(int).values, 1 if op == ">" else 0)
-                else:
-                    nights_fc = fc_map.get("nights", {})
-                    n_min = max(int(nights_fc.get("min", 1)), 1 if op == ">" else 0)
-                    n_max = max(int(nights_fc.get("max", 14)), n_min)
-                    nights = rng.integers(n_min, n_max + 1, size=target_rows)
-
                 left_fc = fc_map.get(left, {})
                 right_fc = fc_map.get(right, {})
                 left_min = pd.to_datetime(left_fc.get("date_min", "1970-01-01"))
@@ -571,11 +640,55 @@ class GenerationAgent(BaseAgent):
                 right_min = pd.to_datetime(right_fc.get("date_min", "1970-01-01"))
                 right_max = pd.to_datetime(right_fc.get("date_max", "2099-12-31"))
 
+                if op == "min_years_after":
+                    years_req = int(rule.get("years", 18))
+                    new_right_dates: List[str] = []
+                    for ld, rd in zip(l_dt, r_dt):
+                        cutoff = (
+                            ld.replace(year=ld.year - years_req, day=28)
+                            if (ld.month == 2 and ld.day == 29)
+                            else ld.replace(year=ld.year - years_req)
+                        )
+                        if rd <= cutoff:
+                            new_right_dates.append(rd.strftime("%Y-%m-%d"))
+                        else:
+                            upper = min(right_max, cutoff)
+                            if right_min <= upper:
+                                span = max(int((upper - right_min).days), 0)
+                                off = int(rng.integers(0, span + 1))
+                                new_right_dates.append((right_min + pd.Timedelta(days=off)).strftime("%Y-%m-%d"))
+                            else:
+                                new_right_dates.append(cutoff.strftime("%Y-%m-%d"))
+                    df[right] = new_right_dates
+                    continue
+
+                force_nights = "nights" in df.columns or "nights" in fc_map
+                if force_nights:
+                    if "nights" in df.columns:
+                        nights = np.maximum(pd.to_numeric(df["nights"], errors="coerce").fillna(1).astype(int).values, 1 if op == ">" else 0)
+                    else:
+                        nights_fc = fc_map.get("nights", {})
+                        n_min = max(int(nights_fc.get("min", 1)), 1 if op == ">" else 0)
+                        n_max = max(int(nights_fc.get("max", 14)), n_min)
+                        nights = rng.integers(n_min, n_max + 1, size=target_rows)
+
                 new_left_dates: List[str] = []
                 new_right_dates: List[str] = []
-                for rd, n in zip(r_dt, nights):
+                for idx_row, (ld, rd) in enumerate(zip(l_dt, r_dt)):
+                    already_valid = (
+                        (op == ">" and ld > rd)
+                        or (op == ">=" and ld >= rd)
+                        or (op == "<" and ld < rd)
+                        or (op == "<=" and ld <= rd)
+                    )
+                    if already_valid and not force_nights:
+                        new_left_dates.append(ld.strftime("%Y-%m-%d"))
+                        new_right_dates.append(rd.strftime("%Y-%m-%d"))
+                        continue
+
+                    n_step = int(nights[idx_row]) if force_nights else int(rng.integers(1, 15))
                     if op in (">", ">="):
-                        step = max(int(n), 1 if op == ">" else 0)
+                        step = max(n_step, 1 if op == ">" else 0)
                         if op == ">" and rd >= left_max and right_min < left_max:
                             rd = max(right_min, left_max - pd.Timedelta(days=1))
                         cand = rd + pd.Timedelta(days=step)
@@ -583,13 +696,15 @@ class GenerationAgent(BaseAgent):
                         if op == ">" and cand <= rd and rd < left_max:
                             cand = rd + pd.Timedelta(days=1)
                     else:
-                        step = max(int(n), 1 if op == "<" else 0)
-                        if op == "<" and rd <= left_min and right_max > left_min:
-                            rd = min(right_max, left_min + pd.Timedelta(days=1))
-                        cand = rd - pd.Timedelta(days=step)
-                        cand = min(max(cand, left_min), left_max)
-                        if op == "<" and cand >= rd and rd > left_min:
-                            cand = rd - pd.Timedelta(days=1)
+                        min_gap = 1 if op == "<" else 0
+                        upper = min(left_max, rd - pd.Timedelta(days=min_gap))
+                        if left_min <= upper:
+                            span = max(int((upper - left_min).days), 0)
+                            off = int(rng.integers(0, span + 1))
+                            cand = left_min + pd.Timedelta(days=off)
+                        else:
+                            cand = rd - pd.Timedelta(days=min_gap)
+                            cand = min(max(cand, left_min), left_max)
                     new_left_dates.append(cand.strftime("%Y-%m-%d"))
                     new_right_dates.append(rd.strftime("%Y-%m-%d"))
 

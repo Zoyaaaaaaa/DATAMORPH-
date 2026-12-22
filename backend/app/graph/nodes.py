@@ -14,11 +14,17 @@ from app.agents.evaluator import evaluation_agent
 from app.agents.reporter import reporter_agent
 
 
+def _mark_node(state: GraphState, node_name: str) -> None:
+    if not state.nodes_executed or state.nodes_executed[-1] != node_name:
+        state.nodes_executed.append(node_name)
+
+
 async def node_input_resolver(state: GraphState) -> GraphState:
     if not state.session_id:
         state.session_id = "default"
     if not state.max_iterations:
         state.max_iterations = 5
+    _mark_node(state, "input_resolver")
     return state
 
 
@@ -27,6 +33,7 @@ async def node_data_analyst(state: GraphState) -> GraphState:
     result = await analyst_agent.run(state)
     latency_ms = (time.time() - start) * 1000
     result.execution_logs.append(f"[Node Latency] data_analyst: {latency_ms:.2f}ms")
+    _mark_node(result, "data_analyst")
     return result
 
 
@@ -35,6 +42,7 @@ async def node_requirement(state: GraphState) -> GraphState:
     result = await requirement_agent.run(state)
     latency_ms = (time.time() - start) * 1000
     result.execution_logs.append(f"[Node Latency] requirement: {latency_ms:.2f}ms")
+    _mark_node(result, "requirement")
     return result
 
 
@@ -141,6 +149,7 @@ async def node_capability_check(state: GraphState) -> GraphState:
     
     latency_ms = (time.time() - start) * 1000
     state.execution_logs.append(f"[Node Latency] capability_check: {latency_ms:.2f}ms")
+    _mark_node(state, "capability_check")
     return state
 
 
@@ -154,6 +163,7 @@ async def node_clarification(state: GraphState) -> GraphState:
         state = await requirement_agent.run(state)
     latency_ms = (time.time() - start) * 1000
     state.execution_logs.append(f"[Node Latency] clarification: {latency_ms:.2f}ms")
+    _mark_node(state, "clarification")
     return state
 
 
@@ -162,6 +172,7 @@ async def node_planner(state: GraphState) -> GraphState:
     result = await planner_agent.run(state)
     latency_ms = (time.time() - start) * 1000
     result.execution_logs.append(f"[Node Latency] planner: {latency_ms:.2f}ms")
+    _mark_node(result, "planner")
     return result
 
 
@@ -174,6 +185,7 @@ async def node_approval(state: GraphState) -> GraphState:
         state.next_agent = "planner"
     latency_ms = (time.time() - start) * 1000
     state.execution_logs.append(f"[Node Latency] approval: {latency_ms:.2f}ms")
+    _mark_node(state, "approval")
     return state
 
 
@@ -182,6 +194,7 @@ async def node_generator(state: GraphState) -> GraphState:
     result = await generation_agent.run(state)
     latency_ms = (time.time() - start) * 1000
     result.execution_logs.append(f"[Node Latency] generator: {latency_ms:.2f}ms")
+    _mark_node(result, "generator")
     return result
 
 
@@ -190,6 +203,7 @@ async def node_evaluation(state: GraphState) -> GraphState:
     result = await evaluation_agent.run(state)
     latency_ms = (time.time() - start) * 1000
     result.execution_logs.append(f"[Node Latency] evaluation: {latency_ms:.2f}ms")
+    _mark_node(result, "evaluation")
     return result
 
 
@@ -211,21 +225,87 @@ async def node_refinement(state: GraphState) -> GraphState:
         state.next_agent = "planner"
     latency_ms = (time.time() - start) * 1000
     state.execution_logs.append(f"[Node Latency] refinement: {latency_ms:.2f}ms")
+    _mark_node(state, "refinement")
     return state
 
 
 async def node_privacy_evaluation(state: GraphState) -> GraphState:
+    """Run deterministic PII scan and source-memorization overlap check."""
+    from pathlib import Path
+    import pandas as pd
+    from app.tools.profiling import local_detect_sensitive_columns, _read_dataset
+
     start = time.time()
+    pii_detected: list[str] = []
+    exact_row_overlap_pct = 0.0
+    risk_level = "low"
+    privacy_pass = True
+
+    output_path = state.generation.output_path if state.generation else None
+    synth_csv = (Path(output_path) / "synthetic.csv") if output_path else None
+
+    if synth_csv and synth_csv.exists():
+        pii_info = local_detect_sensitive_columns(str(synth_csv))
+        pii_detected = list(pii_info.get("sensitive_columns") or [])
+        synth_df = pd.read_csv(synth_csv)
+
+        # Detect extra date-of-birth/zip/city/state/gender quasi-identifiers or email patterns
+        pii_name_tokens = ("birth", "dob", "zip", "postal", "mrn", "tax", "ip_")
+        for col in synth_df.columns:
+            col_l = col.lower()
+            if col not in pii_detected and any(t in col_l for t in pii_name_tokens):
+                pii_detected.append(col)
+            elif col not in pii_detected and synth_df[col].dtype == object:
+                sample = synth_df[col].dropna().astype(str).head(25)
+                if sample.str.contains(r"@[^@\s]+\.", regex=True).any():
+                    pii_detected.append(col)
+
+        # Check exact memorization overlap if source dataset exists
+        if state.dataset_path and Path(state.dataset_path).exists():
+            try:
+                real_df = _read_dataset(state.dataset_path)
+                common_cols = [c for c in real_df.columns if c in synth_df.columns]
+                if common_cols and len(synth_df) > 0:
+                    real_tuples = set(map(tuple, real_df[common_cols].astype(str).values))
+                    synth_tuples = [tuple(r) for r in synth_df[common_cols].astype(str).values]
+                    matches = sum(1 for t in synth_tuples if t in real_tuples)
+                    exact_row_overlap_pct = round(matches / len(synth_tuples) * 100.0, 2)
+                    if exact_row_overlap_pct >= 20.0:
+                        risk_level = "high"
+                        privacy_pass = False
+                    elif exact_row_overlap_pct > 0.0:
+                        risk_level = "medium"
+            except Exception:
+                pass
+
+    privacy_report = {
+        "privacy_pass": privacy_pass,
+        "pii_detected": pii_detected,
+        "pii_count": len(pii_detected),
+        "risk_level": risk_level,
+        "synthetic_only_no_real_pii": not bool(state.dataset_path),
+        "exact_row_overlap_pct": exact_row_overlap_pct,
+        "method": "deterministic_pii_and_memorization_audit",
+    }
+
     if state.evaluation:
-        state.evaluation.privacy_pass = True
+        state.evaluation.privacy_pass = privacy_pass
+        state.evaluation.privacy_evaluation = privacy_report
+
+    state.execution_logs.append(
+        f"[Privacy Evaluation] pii_detected={pii_detected}, risk_level={risk_level}, "
+        f"exact_row_overlap_pct={exact_row_overlap_pct}%, privacy_pass={privacy_pass}"
+    )
     state.next_agent = "report"
     latency_ms = (time.time() - start) * 1000
     state.execution_logs.append(f"[Node Latency] privacy: {latency_ms:.2f}ms")
+    _mark_node(state, "privacy")
     return state
 
 
 async def node_finalize_with_warnings(state: GraphState) -> GraphState:
     start = time.time()
+    _mark_node(state, "finalize_with_warnings")
     result = await reporter_agent.run(state)
     latency_ms = (time.time() - start) * 1000
     result.execution_logs.append(f"[Node Latency] finalize_with_warnings: {latency_ms:.2f}ms")
@@ -235,7 +315,8 @@ async def node_finalize_with_warnings(state: GraphState) -> GraphState:
 async def node_unsupported_request(state: GraphState) -> GraphState:
     """Handle unsupported requests by producing a rejection report."""
     start = time.time()
-    
+    _mark_node(state, "unsupported_request")
+
     cap_check = state.capability_check
     if cap_check and not cap_check.supported:
         # Build final report for unsupported request
@@ -249,6 +330,7 @@ async def node_unsupported_request(state: GraphState) -> GraphState:
             "suggested_alternative": cap_check.suggested_alternative,
             "supported_capabilities": ["single_table_generation"],
             "unsupported_capabilities": ["multi_table_generation", "foreign_key_relationships", "referential_integrity"],
+            "nodes_executed": list(state.nodes_executed),
         }
         state.execution_logs.append("[Unsupported Request] Generation skipped - capability not supported")
         state.execution_logs.append(f"[Unsupported Request] Requested: {cap_check.requested_capability}")
@@ -258,7 +340,7 @@ async def node_unsupported_request(state: GraphState) -> GraphState:
         # Should not reach here, but handle gracefully
         state.execution_logs.append("[Unsupported Request] Unexpected: capability check passed but routed here")
         state.completed = True
-    
+
     latency_ms = (time.time() - start) * 1000
     state.execution_logs.append(f"[Node Latency] unsupported_request: {latency_ms:.2f}ms")
     return state
@@ -266,6 +348,7 @@ async def node_unsupported_request(state: GraphState) -> GraphState:
 
 async def node_report(state: GraphState) -> GraphState:
     start = time.time()
+    _mark_node(state, "report")
     result = await reporter_agent.run(state)
     latency_ms = (time.time() - start) * 1000
     result.execution_logs.append(f"[Node Latency] report: {latency_ms:.2f}ms")

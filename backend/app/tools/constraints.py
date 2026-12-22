@@ -91,7 +91,7 @@ def extract_explicit_columns(text: str) -> Tuple[List[str], bool]:
                 if re.match(r"^\d+\.\s+[A-Z][a-z]+\s+[a-z]+", stripped):
                     break
                 m_item = re.match(
-                    r"^(?:[-*•]+|\d+[.)])\s*`?([a-zA-Z][a-zA-Z0-9_ ]{1,35}?)`?(?:\s*\([^)]*\))?\s*$",
+                    r"^(?:[-*•]+|\d+[.)])\s*`?([a-zA-Z][a-zA-Z0-9_]{0,35}|[a-zA-Z]+(?:\s+[a-zA-Z0-9_]+){0,2})`?(?:\s*[:\-–]\s*.+|\s*\([^)]*\))?\s*$",
                     stripped,
                 )
                 if m_item:
@@ -163,9 +163,18 @@ def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[s
             continue
         line_lower = line.lower()
 
-        # Find column(s) explicitly mentioned on this line
-        # Use word boundary matching to avoid partial matches
-        matched_cols = [c for c in known_cols if re.search(rf"\b{re.escape(c.lower())}\b", line_lower)]
+        # If bullet starts with "- col_name: ...", bind constraints specifically to that column
+        m_bullet_col = re.match(
+            r"^(?:[-*•]+|\d+[.)])\s*`?([a-zA-Z][a-zA-Z0-9_ ]{1,35}?)`?\s*[:\-–]",
+            line,
+        )
+        matched_cols: List[str] = []
+        if m_bullet_col:
+            bullet_clean = _clean_col_name(m_bullet_col.group(1))
+            matched_cols = [c for c in known_cols if c.lower() == bullet_clean]
+
+        if not matched_cols:
+            matched_cols = [c for c in known_cols if re.search(rf"\b{re.escape(c.lower())}\b", line_lower)]
         if not matched_cols:
             matched_cols = [
                 c for c in known_cols
@@ -176,7 +185,10 @@ def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[s
             continue
 
         # Skip pure cross-column rule lines when extracting single-column ranges/enums
-        if len(matched_cols) >= 2 and re.search(r"\bmust\s+be\s+(?:after|before|greater\s+than|less\s+than)\b", line_lower):
+        if len(matched_cols) >= 2 and re.search(
+            r"\b(?:must\s+be\s+(?:after|before|greater\s+than|less\s+than)|must\s+match)\b",
+            line_lower,
+        ):
             continue
 
         for col in matched_cols:
@@ -188,7 +200,8 @@ def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[s
             if "not null" in line_lower or "no null" in line_lower or "non-null" in line_lower or "required" in line_lower:
                 fc["non_null"] = True
 
-            # 1. ID format example e.g. "format EMP001, EMP002" or "format HTL001, HTL002"
+            # 1. ID format example e.g. "format EMP001, EMP002" or "format: PAT001, PAT002"
+            # This should take precedence over generic digit_length patterns
             if "id" in col.lower() or "code" in col.lower() or "format" in line_lower:
                 m_fmt = re.search(
                     r"(?:format|pattern|like|e\.g\.)\s*[:=]?\s*([A-Za-z]{1,15}[-_]?)(\d{2,6})\b",
@@ -202,22 +215,74 @@ def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[s
                     fc["id_width"] = width
                     fc["id_regex"] = rf"^{re.escape(prefix)}\d{{{width}}}$"
                     fc["unique"] = True
+                    # Mark that we have an explicit ID format to prevent override
+                    fc["_explicit_id_format"] = True
 
-            # 2. Allowed categorical values e.g. "must be one of Standard, Deluxe, Suite, or Presidential."
+            # 2. Allowed categorical values
             m_enum = re.search(
                 r"(?:must\s+be\s+one\s+of|one\s+of|allowed\s+values(?:\s+are)?|valid\s+values(?:\s+are)?)\s*[:=]?\s*([^\n.;]+)",
                 line,
                 re.IGNORECASE,
             )
-            if m_enum:
-                raw_list = m_enum.group(1).strip()
-                parts = re.split(r"\s*,\s*(?:\bor\b\s+)?|\s+\bor\b\s+", raw_list)
+            if not m_enum and m_bullet_col and ":" in line:
+                rhs = line.split(":", 1)[1].strip().rstrip(".")
+                if (
+                    "," in rhs
+                    and not re.search(r"\b(?:format|between|from|e\.g\.|etc|must|matching)\b|->", rhs, re.IGNORECASE)
+                    and "(" not in rhs
+                ):
+                    m_enum_rhs = rhs
+                else:
+                    m_enum_rhs = None
+            else:
+                m_enum_rhs = m_enum.group(1).strip() if m_enum else None
+
+            if m_enum_rhs:
+                parts = re.split(r"\s*,\s*(?:\bor\b\s+)?|\s+\bor\b\s+", m_enum_rhs)
                 vals = [p.strip().strip("\"'`") for p in parts if p.strip().strip("\"'`")]
-                if len(vals) >= 2:
+                if len(vals) >= 2 and all(len(v) <= 35 for v in vals) and not any("->" in v or "etc" in v.lower() for v in vals):
                     fc["allowed_values"] = vals
 
+            # 2b. Exact N-digit format e.g. "10-digit phone number", "must be exactly 10 digits", "5-digit ZIP code"
+            # Skip if we already have an explicit ID format (e.g., "ORD001" format)
+            if not fc.get("_explicit_id_format"):
+                m_digits = re.search(r"\b(?:exactly\s+)?(\d+)[-\s]*digits?\b", line_lower)
+                if m_digits:
+                    n_dig = int(m_digits.group(1))
+                    if 1 <= n_dig <= 20:
+                        fc["digit_length"] = n_dig
+                        fc["pattern"] = rf"^\d{{{n_dig}}}$"
+
+            # 2c. Exact N-letter format e.g. "2-letter state code", "2 uppercase letters"
+            m_alpha = re.search(r"\b(?:exactly\s+)?(\d+)[-\s]*(?:(uppercase|lowercase)\s+)?letters?\b", line_lower)
+            if m_alpha and not fc.get("allowed_values"):
+                n_alpha = int(m_alpha.group(1))
+                if 1 <= n_alpha <= 20:
+                    case_hint = m_alpha.group(2)
+                    if not case_hint:
+                        if "uppercase" in line_lower:
+                            case_hint = "upper"
+                        elif "lowercase" in line_lower:
+                            case_hint = "lower"
+                    fc["alpha_length"] = n_alpha
+                    if case_hint == "upper":
+                        fc["alpha_case"] = "upper"
+                        fc["pattern"] = rf"^[A-Z]{{{n_alpha}}}$"
+                    elif case_hint == "lower":
+                        fc["alpha_case"] = "lower"
+                        fc["pattern"] = rf"^[a-z]{{{n_alpha}}}$"
+                    else:
+                        fc["pattern"] = rf"^[A-Za-z]{{{n_alpha}}}$"
+
+            # 2d. Email format hint e.g. "Valid email format" / "contain @ and . characters"
+            if (
+                ("email" in col.lower() and ("valid email" in line_lower or "email format" in line_lower or "@" in line_lower))
+                or ("contain @" in line_lower and "." in line_lower)
+            ):
+                fc["format_type"] = "email"
+                fc["pattern"] = r"^[^@\s]+@[^@\s]+\.[^@\s]+$"
+
             # 3. Date range e.g. "between 2026-09-01 and 2026-12-31"
-            # Apply if column name appears in the same line with the date range
             m_date = re.search(
                 r"(?:between|from)\s+(\d{4}-\d{2}-\d{2})\s+(?:and|to|-)\s+(\d{4}-\d{2}-\d{2})",
                 line,
@@ -230,7 +295,6 @@ def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[s
                 continue
 
             # 4. Numeric range e.g. "between 1 and 6" or "between 2000 and 100000"
-            # Strip ISO dates first so YYYY-MM-DD literals are not misparsed as num1-num2
             line_no_dates = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", "", line)
             m_num = re.search(
                 r"(?:between|from)\s+([\d,]+(?:\.\d+)?)\s+(?:and|to|-)\s+([\d,]+(?:\.\d+)?)",
@@ -282,6 +346,27 @@ def extract_cross_column_rules(text: str, columns: List[str]) -> List[Dict[str, 
         if re.search(r"\b(?:refinement|violation|error|failed)\b", line):
             continue
 
+        # Year-gap rule: e.g. "Age at registration must be >= 18 years" or "<col1> >= 18 years after <col2>"
+        m_age = re.search(
+            r"\bage(?:\s+at\s+([a-z_]+))?\s+(?:must\s+be\s+)?(?:>=|at\s+least)\s*(\d+)\s*years?\b",
+            line,
+        )
+        if m_age:
+            years_val = m_age.group(2)
+            event_hint = m_age.group(1) or ""
+            birth_cols = [c for c in columns if any(k in c.lower() for k in ("birth", "dob"))]
+            date_cols = [c for c in columns if ("date" in c.lower() or "time" in c.lower()) and c not in birth_cols]
+            event_col = None
+            if event_hint:
+                event_col = next((c for c in date_cols if event_hint in c.lower()), None)
+            if not event_col and len(date_cols) == 1:
+                event_col = date_cols[0]
+            if birth_cols and event_col:
+                rule = {"left": event_col, "op": "min_years_after", "right": birth_cols[0], "years": years_val}
+                if rule not in rules:
+                    rules.append(rule)
+                continue
+
         # Find ordered column mentions on this line
         mentions: List[Tuple[int, str]] = []
         for cl, orig in cols_lower.items():
@@ -293,7 +378,6 @@ def extract_cross_column_rules(text: str, columns: List[str]) -> List[Dict[str, 
         if len(mentions) >= 2:
             left_col = mentions[0][1]
             right_col = mentions[1][1]
-            # Check if the ordering keyword appears between the two column mentions
             left_pos = mentions[0][0]
             right_pos = mentions[1][0]
             between_text = line[left_pos:right_pos]
@@ -308,12 +392,71 @@ def extract_cross_column_rules(text: str, columns: List[str]) -> List[Dict[str, 
     return rules
 
 
+def extract_paired_dependencies(text: str, columns: List[str]) -> List[Dict[str, Any]]:
+    """Extract correlated/matching column dependencies & explicit A -> B mappings."""
+    if not text or not columns:
+        return []
+
+    deps: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    cols_lower = {c.lower(): c for c in columns}
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        line_lower = line.lower()
+
+        if not re.search(r"\b(?:match(?:ing)?|correspond|mapped|based\s+on)\b|->", line_lower):
+            continue
+
+        # Find column mentions in order
+        mentions: List[Tuple[int, str]] = []
+        for cl, orig in cols_lower.items():
+            m = re.search(rf"\b{re.escape(cl)}\b", line_lower)
+            if m:
+                mentions.append((m.start(), orig))
+        mentions.sort(key=lambda x: x[0])
+
+        if len(mentions) >= 2:
+            # Determine source (key) -> target order:
+            # If line starts with "- target_col: ... matching source_col", key is source_col
+            col_a, col_b = mentions[0][1], mentions[1][1]
+            if re.search(rf"\b{re.escape(col_a.lower())}\b.*\bmatching\b.*\b{re.escape(col_b.lower())}\b", line_lower):
+                key_col, val_col = col_b, col_a
+            else:
+                key_col, val_col = col_a, col_b
+
+            entry = deps.setdefault((key_col, val_col), {"columns": [key_col, val_col], "mapping": {}, "source": "prompt"})
+
+            # Extract any explicit "LeftVal -> RightVal" examples on the same line
+            for m_pair in re.finditer(r"([A-Za-z0-9 .'-]{2,35}?)\s*->\s*([A-Za-z0-9 .'-]{1,25})(?=[,);\n]|$)", line):
+                src_v = re.sub(r"^(?:e\.g\.|for example|such as)\s*[,:]?\s*", "", m_pair.group(1).strip(), flags=re.IGNORECASE).strip()
+                tgt_v = m_pair.group(2).strip()
+                if src_v and tgt_v:
+                    entry["mapping"][src_v] = tgt_v
+
+    return list(deps.values())
+
+
+def _format_cell_for_pattern(v: Any) -> str:
+    """Convert value to string for pattern matching, preserving date formats."""
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    if pd.isna(v):
+        return ""
+    # Preserve datetime string representation
+    if hasattr(v, 'strftime'):
+        return v.strftime("%Y-%m-%d")
+    return str(v)
+
+
 def validate_synthetic_dataframe(
     df: pd.DataFrame,
     target_rows: Optional[int],
     required_columns: List[str],
     field_constraints: Dict[str, Dict[str, Any]],
     cross_column_rules: Optional[List[Dict[str, str]]] = None,
+    paired_constraints: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Deterministically validate generated synthetic DataFrame against all requirements.
 
@@ -379,11 +522,19 @@ def validate_synthetic_dataframe(
 
         if fc.get("id_regex"):
             pattern = re.compile(fc["id_regex"])
-            bad = [str(v) for v in series.dropna() if not pattern.match(str(v))]
+            bad = [_format_cell_for_pattern(v) for v in series.dropna() if not pattern.match(_format_cell_for_pattern(v))]
             ok = len(bad) == 0
             checks.append({"check": f"{col}:id_format", "expected": fc["id_regex"], "passed": ok})
             if not ok:
                 failures.append(f"Column '{col}' format violation (e.g. {bad[0]} does not match {fc['id_regex']}).")
+
+        if fc.get("pattern") and fc["pattern"] != fc.get("id_regex"):
+            pattern = re.compile(fc["pattern"])
+            bad = [_format_cell_for_pattern(v) for v in series.dropna() if not pattern.match(_format_cell_for_pattern(v))]
+            ok = len(bad) == 0
+            checks.append({"check": f"{col}:pattern", "expected": fc["pattern"], "passed": ok})
+            if not ok:
+                failures.append(f"Column '{col}' pattern violation (e.g. {bad[0]} does not match {fc['pattern']}).")
 
         if fc.get("allowed_values"):
             allowed = set(fc["allowed_values"])
@@ -441,11 +592,18 @@ def validate_synthetic_dataframe(
             continue
 
         # Attempt datetime comparison first if either looks like a date column
+        # Check column names for date indicators
+        date_indicators = ("date", "time", "dob", "birth", "created", "updated", "registered")
+        is_date_col = any(ind in left_col.lower() or ind in right_col.lower() for ind in date_indicators)
+
         l_dt = pd.to_datetime(df[left_col], errors="coerce")
         r_dt = pd.to_datetime(df[right_col], errors="coerce")
-        if not l_dt.isna().any() and not r_dt.isna().any():
+
+        if is_date_col or (not l_dt.isna().any() and not r_dt.isna().any()):
+            # Use datetime comparison
             l_cmp, r_cmp = l_dt, r_dt
         else:
+            # Fall back to numeric comparison
             l_cmp = pd.to_numeric(df[left_col], errors="coerce")
             r_cmp = pd.to_numeric(df[right_col], errors="coerce")
 
@@ -453,7 +611,15 @@ def validate_synthetic_dataframe(
             ok = False
             bad_rows = [_to_python_type(i) for i in range(len(df))]
         else:
-            if op == ">":
+            if op == "min_years_after":
+                years_req = int(rule.get("years", 18))
+                cutoff = r_cmp.apply(
+                    lambda d: d.replace(year=d.year + years_req, day=28)
+                    if (d.month == 2 and d.day == 29)
+                    else d.replace(year=d.year + years_req)
+                )
+                mask = l_cmp >= cutoff
+            elif op == ">":
                 mask = l_cmp > r_cmp
             elif op == "<":
                 mask = l_cmp < r_cmp
@@ -473,6 +639,30 @@ def validate_synthetic_dataframe(
             failures.append(
                 f"Cross-column violation ({left_col} {op} {right_col}) on {len(bad_rows)} row(s), "
                 f"e.g. row {sample_idx}: {_to_python_type(df.loc[sample_idx, left_col])} vs {_to_python_type(df.loc[sample_idx, right_col])}."
+            )
+
+    # 5. Paired/correlated column consistency rules (e.g. city -> state)
+    for dep in (paired_constraints or []):
+        dep_cols = dep.get("columns") or []
+        mapping = dep.get("mapping") or {}
+        if len(dep_cols) < 2 or not mapping:
+            continue
+        k_col, v_col = dep_cols[0], dep_cols[1]
+        if k_col not in df.columns or v_col not in df.columns:
+            continue
+        mismatches = []
+        for idx in df.index:
+            kv = _format_cell_for_pattern(df.loc[idx, k_col])
+            vv = _format_cell_for_pattern(df.loc[idx, v_col])
+            if kv in mapping and vv != str(mapping[kv]):
+                mismatches.append((_to_python_type(idx), kv, vv, mapping[kv]))
+        ok = len(mismatches) == 0
+        checks.append({"check": f"paired:{k_col}->{v_col}", "passed": ok})
+        if not ok:
+            r_idx, kv, vv, exp_v = mismatches[0]
+            failures.append(
+                f"Paired value mismatch ({k_col} -> {v_col}) on {len(mismatches)} row(s), "
+                f"e.g. row {r_idx}: '{kv}' mapped to '{vv}' instead of '{exp_v}'."
             )
 
     total = len(checks)

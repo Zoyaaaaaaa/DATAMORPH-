@@ -10,13 +10,18 @@ FastAPI (generation.py)
 LangGraph Workflow (workflow.py)
     ↓
     ├─→ input_resolver (node)
+    ├─→ capability_check (node) - Multi-table detection
     ├─→ data_analyst (node) → analyst_agent
     ├─→ requirement (node) → requirement_agent
     ├─→ planner (node) → planner_agent
     ├─→ generator (node) → generation_agent
     ├─→ evaluation (node) → evaluation_agent
-    └─→ report (node) → reporter_agent
+    ├─→ privacy (node) - PII detection & safety audit (always runs)
+    ├─→ report (node) → reporter_agent
+    └─→ finalize_with_warnings (node) - For failed/low-quality generations
 ```
+
+**Note:** Privacy evaluation always runs after evaluation, regardless of quality score, as a safety audit to detect PII even in low-quality synthetic data.
 
 ---
 

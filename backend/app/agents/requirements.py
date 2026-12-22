@@ -56,6 +56,7 @@ class RequirementAgent(BaseAgent):
             extract_cross_column_rules,
             extract_explicit_columns,
             extract_field_constraints,
+            extract_paired_dependencies,
             extract_target_rows,
         )
 
@@ -72,6 +73,7 @@ class RequirementAgent(BaseAgent):
 
         parsed_field_constraints = extract_field_constraints(state.user_request, cols)
         parsed_cross_rules = extract_cross_column_rules(state.user_request, cols)
+        parsed_paired_deps = extract_paired_dependencies(state.user_request, cols)
         required_cols = cols if (is_strict_schema or not state.dataset_path) else []
 
         req_lower = state.user_request.lower()
@@ -97,6 +99,7 @@ class RequirementAgent(BaseAgent):
                     required_columns=required_cols,
                     field_constraints=parsed_field_constraints,
                     cross_column_rules=parsed_cross_rules,
+                    paired_constraints=parsed_paired_deps,
                     ambiguities=["LLM unavailable; using deterministic specification parser"],
                 ),
                 state=state,
@@ -109,8 +112,14 @@ class RequirementAgent(BaseAgent):
             elif not req.target_rows:
                 req.target_rows = 25
 
-            if required_cols and not req.required_columns:
+            if required_cols and (is_strict_schema or not req.required_columns):
                 req.required_columns = required_cols
+            if req.required_columns and len(req.required_columns) > len(cols):
+                cols = list(req.required_columns)
+                parsed_field_constraints = extract_field_constraints(state.user_request, cols)
+                parsed_cross_rules = extract_cross_column_rules(state.user_request, cols)
+                parsed_paired_deps = extract_paired_dependencies(state.user_request, cols)
+
             if parsed_field_constraints:
                 merged_fc = dict(req.field_constraints or {})
                 for k, v in parsed_field_constraints.items():
@@ -128,33 +137,48 @@ class RequirementAgent(BaseAgent):
                         existing.append(r)
                 req.cross_column_rules = existing
 
+            if parsed_paired_deps:
+                req.paired_constraints = parsed_paired_deps
+
             # Re-run model validators after merging deterministic rules
             req = GenerationRequirement.model_validate(req.model_dump())
 
-            # Fetch realistic entity sample pools from LLM for descriptive string columns without enums
+            # Fetch realistic entity sample pools & paired mappings from LLM
             if not state.dataset_path and cols:
+                paired_col_names = {c for dep in (req.paired_constraints or []) for c in dep.get("columns", [])}
                 unconstrained_entity_cols = [
                     c for c in cols
-                    if c not in req.field_constraints
-                    or (
-                        not req.field_constraints[c].get("allowed_values")
-                        and not req.field_constraints[c].get("id_prefix")
-                        and "min" not in req.field_constraints[c]
-                        and "date_min" not in req.field_constraints[c]
-                        and not any(w in c.lower() for w in ("date", "age", "amount", "price", "salary", "count", "guests"))
+                    if (
+                        c not in req.field_constraints
+                        or (
+                            not req.field_constraints[c].get("allowed_values")
+                            and not req.field_constraints[c].get("id_prefix")
+                            and "digit_length" not in req.field_constraints[c]
+                            and not req.field_constraints[c].get("format_type")
+                            and "min" not in req.field_constraints[c]
+                            and "date_min" not in req.field_constraints[c]
+                            and not any(w in c.lower() for w in ("date", "age", "amount", "price", "salary", "count", "guests", "phone", "zip", "email"))
+                        )
                     )
+                    and c not in paired_col_names
                 ]
-                if unconstrained_entity_cols and self.llm is not None:
-                    req.semantic_hints = await self._fetch_semantic_hints(
-                        state, unconstrained_entity_cols
+                if (unconstrained_entity_cols or req.paired_constraints) and self.llm is not None:
+                    hints, resolved_pairs = await self._fetch_semantic_hints(
+                        state,
+                        unconstrained_entity_cols,
+                        req.paired_constraints,
+                        req.field_constraints,
                     )
+                    req.semantic_hints = hints
+                    if resolved_pairs:
+                        req.paired_constraints = resolved_pairs
 
             state.requirement = req
             self.record_log(
                 state,
                 f"Parsed requirement: operation={req.operation}, target_rows={req.target_rows}, "
                 f"required_columns={req.required_columns}, constrained_fields={list((req.field_constraints or {}).keys())}, "
-                f"cross_column_rules={req.cross_column_rules}",
+                f"cross_column_rules={req.cross_column_rules}, paired_constraints={len(req.paired_constraints)}",
             )
             state.clarification_questions = req.clarification_questions
             state.clarification_needed = len(req.clarification_questions) > 0
@@ -172,30 +196,102 @@ class RequirementAgent(BaseAgent):
         return state
 
     async def _fetch_semantic_hints(
-        self, state: GraphState, entity_cols: list[str]
-    ) -> dict[str, list[str]]:
+        self,
+        state: GraphState,
+        entity_cols: list[str],
+        paired_deps: list[dict] | None = None,
+        field_constraints: dict[str, dict] | None = None,
+    ) -> tuple[dict[str, list[str]], list[dict]]:
+        import re
         from pydantic import BaseModel, Field
 
         class ColumnSamplePool(BaseModel):
             column_name: str
             sample_values: list[str] = Field(default_factory=list)
 
+        class PairedKV(BaseModel):
+            key: str
+            value: str
+
+        class PairedColumnMapping(BaseModel):
+            key_column: str
+            value_column: str
+            pairs: list[PairedKV] = Field(default_factory=list)
+
         class SemanticDomainHints(BaseModel):
             pools: list[ColumnSamplePool] = Field(default_factory=list)
+            paired_mappings: list[PairedColumnMapping] = Field(default_factory=list)
+
+        fc_map = field_constraints or {}
+        deps = paired_deps or []
+        dep_summary = []
+        for dep in deps:
+            dep_cols = dep.get("columns", [])
+            if len(dep_cols) >= 2:
+                k_col, v_col = dep_cols[0], dep_cols[1]
+                k_allowed = (fc_map.get(k_col) or {}).get("allowed_values", [])
+                v_pat = (fc_map.get(v_col) or {}).get("pattern", "")
+                dep_summary.append({
+                    "key_column": k_col,
+                    "value_column": v_col,
+                    "required_keys": k_allowed,
+                    "value_pattern": v_pat,
+                    "seed_examples": dep.get("mapping", {}),
+                })
 
         sys_p = (
             "Given domain context and column names, return 8-12 realistic, diverse sample values "
-            "for each requested descriptive string column."
+            "for each independent descriptive column, AND for any requested paired column dependencies, "
+            "return accurate paired key->value mappings covering every required key and respecting patterns."
         )
-        usr_p = f"Domain context:\n{state.user_request}\nColumns needing realistic entity names/values: {entity_cols}"
+        usr_p = (
+            f"Domain context:\n{state.user_request}\n"
+            f"Independent columns needing realistic entity values: {entity_cols}\n"
+            f"Paired column dependencies needing exact mappings: {dep_summary}"
+        )
         res = await self.ainvoke_structured(
             sys_p, usr_p, SemanticDomainHints, fallback=SemanticDomainHints(), state=state
         )
-        return {
+
+        pools = {
             p.column_name: [v.strip() for v in p.sample_values if str(v).strip()]
             for p in (res.pools or [])
             if p.column_name and p.sample_values
         }
+
+        updated_deps: list[dict] = []
+        llm_pair_map = {(m.key_column, m.value_column): m.pairs for m in (res.paired_mappings or [])}
+        for dep in deps:
+            dep_cols = dep.get("columns", [])
+            if len(dep_cols) < 2:
+                updated_deps.append(dep)
+                continue
+            k_col, v_col = dep_cols[0], dep_cols[1]
+            merged_map = dict(dep.get("mapping") or {})
+            v_fc = fc_map.get(v_col) or {}
+            v_regex = re.compile(v_fc["pattern"]) if v_fc.get("pattern") else None
+            v_allowed = set(v_fc["allowed_values"]) if v_fc.get("allowed_values") else None
+
+            for pair in llm_pair_map.get((k_col, v_col), []):
+                k_val = str(pair.key).strip()
+                v_val = str(pair.value).strip()
+                if not k_val or not v_val:
+                    continue
+                if v_regex and not v_regex.match(v_val):
+                    continue
+                if v_allowed and v_val not in v_allowed:
+                    continue
+                # Explicit prompt examples take precedence if already present
+                if k_val not in merged_map:
+                    merged_map[k_val] = v_val
+
+            updated_deps.append({
+                "columns": dep_cols,
+                "mapping": merged_map,
+                "source": "llm+prompt" if merged_map else dep.get("source", "prompt"),
+            })
+
+        return pools, updated_deps
 
 
 requirement_agent = RequirementAgent()

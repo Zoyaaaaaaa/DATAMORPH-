@@ -175,6 +175,7 @@ class EvaluationAgent(BaseAgent):
             required_columns=list(req.required_columns) if req else [],
             field_constraints=dict(req.field_constraints) if req else {},
             cross_column_rules=list(req.cross_column_rules) if req else [],
+            paired_constraints=list(req.paired_constraints) if req else [],
         )
 
     @staticmethod

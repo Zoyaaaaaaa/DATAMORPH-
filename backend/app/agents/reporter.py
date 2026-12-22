@@ -42,6 +42,10 @@ class ReporterAgent(BaseAgent):
             "session_id": state.session_id,
             "user_request": state.user_request,
             "operation": requirement.operation if requirement else "unknown",
+            "decision": evaluation.decision if evaluation else "not_run",
+            "quality_score": evaluation.overall_score if (evaluation and evaluation.overall_score is not None) else 0.0,
+            "privacy_evaluation": evaluation.privacy_evaluation if evaluation else {},
+            "nodes_executed": list(state.nodes_executed),
             "dataset_profile": profile.model_dump(mode="json") if profile else None,
             "generation": {
                 "status": generation.status if generation else "not_run",
@@ -62,6 +66,7 @@ class ReporterAgent(BaseAgent):
                 "quality_acceptable": evaluation.quality_acceptable if evaluation else False,
                 "critical_failures": evaluation.critical_failures if evaluation else [],
                 "target_requirements_met": evaluation.target_requirements_met if evaluation else False,
+                "privacy_pass": evaluation.privacy_pass if evaluation else False,
                 "refinement_suggestions": evaluation.refinement_suggestions if evaluation else [],
             },
             "iterations": state.iteration,
