@@ -34,12 +34,13 @@ class EvaluationAgent(BaseAgent):
 
         generation = state.generation
         if not generation or generation.status != "completed":
+            err_detail = state.generation_error or (generation.error if generation else None) or "Generation did not complete successfully"
             state.evaluation = EvaluationResult(
                 decision="fail",
-                critical_failures=["Generation did not complete successfully"],
+                critical_failures=[err_detail],
                 quality_acceptable=False,
             )
-            state.next_agent = "evaluation"
+            state.next_agent = "finalize"
             return state
 
         eval_result = EvaluationResult()
@@ -116,10 +117,11 @@ class EvaluationAgent(BaseAgent):
                 self._check_targets(state, generation) and len(constraint_failures) == 0
             )
 
-            # 6. Decision
+            # 6. Decision — deterministic RuleBased failures won't heal via blind loops; fail and report cleanly
+            is_deterministic_plan = (state.plan.generator == "RuleBased") if state.plan else False
             if eval_result.quality_acceptable and eval_result.target_requirements_met:
                 eval_result.decision = "pass"
-            elif state.iteration >= state.max_iterations:
+            elif state.iteration >= state.max_iterations or (is_deterministic_plan and eval_result.critical_failures):
                 eval_result.decision = "fail" if eval_result.critical_failures else "needs_human_review"
             elif eval_result.critical_failures:
                 eval_result.decision = "refine"

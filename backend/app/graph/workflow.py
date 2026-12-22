@@ -84,7 +84,14 @@ def build_graph(
 
     # Edges with routing
     builder.add_conditional_edges("input_resolver", route_after_input, {
+        "capability_check": "capability_check",
         "data_analyst": "data_analyst",
+        "unsupported_request": "unsupported_request",
+        "end": END,
+    })
+    builder.add_conditional_edges("capability_check", route_after_capability_check, {
+        "data_analyst": "data_analyst",
+        "unsupported_request": "unsupported_request",
         "end": END,
     })
     builder.add_conditional_edges("data_analyst", lambda _: "requirement", {
@@ -92,12 +99,6 @@ def build_graph(
     })
     builder.add_conditional_edges("requirement", route_after_requirement, {
         "clarification": "clarification",
-        "capability_check": "capability_check",
-        "planner": "planner",
-        "unsupported_request": "unsupported_request",
-        "end": END,
-    })
-    builder.add_conditional_edges("capability_check", route_after_capability_check, {
         "planner": "planner",
         "unsupported_request": "unsupported_request",
         "end": END,

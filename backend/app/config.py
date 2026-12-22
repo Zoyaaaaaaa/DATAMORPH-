@@ -24,7 +24,7 @@ class Settings(BaseSettings):
 
     # --- LLM (Gemini) ---
     GEMINI_API_KEY: str = Field(default="")
-    GEMINI_MODEL: str = Field(default="gemini-2.0-flash")
+    GEMINI_MODEL: str = Field(default="gemini-2.5-flash")
     GEMINI_TEMPERATURE: float = Field(default=0.2)
     GEMINI_MAX_TOKENS: int = Field(default=4096)
 

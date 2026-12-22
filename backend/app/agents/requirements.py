@@ -31,7 +31,14 @@ class RequirementAgent(BaseAgent):
             "change_distribution, from_scratch (schema only), training, testing, privacy_preserving. "
             "Output ONLY a JSON object matching the schema. Ask clarifying questions ONLY if "
             "missing info materially affects the output (e.g., row count, target distribution). "
-            "If the request is complete, set clarification_questions to []."
+            "If the request is complete, set clarification_questions to [].\n\n"
+            "IMPORTANT: For field_constraints, only add constraints for columns that are "
+            "EXPLICITLY mentioned in the user request with that constraint. "
+            "Do NOT apply numeric/date ranges to all columns. For example:\n"
+            "- 'Age between 18 and 75' -> apply min/max ONLY to the 'age' column\n"
+            "- 'Monthly spend between 1000 and 50000' -> apply min/max ONLY to the 'monthly_spend' column\n"
+            "- 'Churned is 0 or 1' -> apply allowed_values ONLY to the 'churned' column\n"
+            "If a column is not explicitly mentioned in the constraint, do NOT add it to field_constraints."
         )
 
         context = f"User request: {state.user_request}\n"
@@ -111,6 +118,8 @@ class RequirementAgent(BaseAgent):
                     if "date_min" in v or "date_max" in v:
                         merged_fc[k].pop("min", None)
                         merged_fc[k].pop("max", None)
+                if cols:
+                    merged_fc = {k: v for k, v in merged_fc.items() if k in cols}
                 req.field_constraints = merged_fc
             if parsed_cross_rules:
                 existing = req.cross_column_rules or []
@@ -118,6 +127,9 @@ class RequirementAgent(BaseAgent):
                     if r not in existing:
                         existing.append(r)
                 req.cross_column_rules = existing
+
+            # Re-run model validators after merging deterministic rules
+            req = GenerationRequirement.model_validate(req.model_dump())
 
             # Fetch realistic entity sample pools from LLM for descriptive string columns without enums
             if not state.dataset_path and cols:

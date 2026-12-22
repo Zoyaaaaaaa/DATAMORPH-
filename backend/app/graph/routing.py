@@ -9,6 +9,10 @@ from app.graph.state import GraphState
 def route_after_input(state: GraphState) -> str:
     if state.error:
         return "end"
+    if not state.capability_check:
+        return "capability_check"
+    if not state.capability_check.supported:
+        return "unsupported_request"
     return "data_analyst"
 
 
@@ -17,10 +21,6 @@ def route_after_requirement(state: GraphState) -> str:
         return "end"
     if state.clarification_needed:
         return "clarification"
-    # Check capabilities - if not checked yet, check them
-    if not state.capability_check:
-        return "capability_check"
-    # If capability check exists and failed, route to unsupported
     if state.capability_check and not state.capability_check.supported:
         return "unsupported_request"
     return "planner"
@@ -31,7 +31,7 @@ def route_after_capability_check(state: GraphState) -> str:
         return "end"
     if state.capability_check and not state.capability_check.supported:
         return "unsupported_request"
-    return "planner"
+    return "data_analyst"
 
 
 def route_after_planner(state: GraphState) -> str:
@@ -67,8 +67,13 @@ def route_after_evaluation(state: GraphState) -> str:
     if not eval_result:
         return "end"
 
-    # Hard stop at max iterations
-    if state.iteration >= state.max_iterations:
+    # Do not loop blindly on hard failures, generation crashes, or max iterations
+    if (
+        state.iteration >= state.max_iterations
+        or eval_result.decision == "fail"
+        or state.generation_error
+        or (state.generation and state.generation.status == "failed")
+    ):
         return "finalize_with_warnings"
 
     if eval_result.critical_failures:
