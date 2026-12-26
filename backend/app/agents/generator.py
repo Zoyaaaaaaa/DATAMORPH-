@@ -393,7 +393,14 @@ class GenerationAgent(BaseAgent):
             if valid_keys:
                 chosen_keys = rng.choice(valid_keys, size=target_rows)
                 data[k_col] = list(chosen_keys)
-                data[v_col] = [mapping[str(k)] for k in chosen_keys]
+                mapped_vals = []
+                for k in chosen_keys:
+                    target_spec = mapping[str(k)]
+                    if isinstance(target_spec, (list, tuple)):
+                        mapped_vals.append(str(rng.choice(list(target_spec))))
+                    else:
+                        mapped_vals.append(str(target_spec))
+                data[v_col] = mapped_vals
 
         full_names = [
             "Aarav Sharma", "Priya Patel", "Rohan Mehta", "Ananya Iyer", "Kavya Nair",

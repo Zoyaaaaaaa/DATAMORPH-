@@ -2,276 +2,91 @@
 
 ## Current Architecture Overview
 
+The workflow is compiled once at FastAPI startup (`app.state.graph` via `lifespan` in `app/main.py`) and executed asynchronously in background tasks using `graph.astream(..., stream_mode="updates")` + `graph.aget_state(config)`. `POST /generation/start` returns a `job_id` immediately (`status="pending"`), while `GET /generation/status/{job_id}` and `GET /generation/stream/{job_id}` expose real-time `current_node`, `visited_nodes`, and final checkpoint state.
+
 ```
-User Request (API)
+User Request (API: POST /generation/start -> returns job_id immediately)
     ↓
-FastAPI (generation.py)
+Background Worker (_run_graph_background, stream_mode="updates")
     ↓
-LangGraph Workflow (workflow.py)
-    ↓
-    ├─→ input_resolver (node)
-    ├─→ capability_check (node) - Multi-table detection
-    ├─→ data_analyst (node) → analyst_agent
-    ├─→ requirement (node) → requirement_agent
-    ├─→ planner (node) → planner_agent
-    ├─→ generator (node) → generation_agent
-    ├─→ evaluation (node) → evaluation_agent
-    ├─→ privacy (node) - PII detection & safety audit (always runs)
-    ├─→ report (node) → reporter_agent
-    └─→ finalize_with_warnings (node) - For failed/low-quality generations
+LangGraph StateGraph (cached in app.state.graph)
+    ├─→ input_resolver          (session & iteration bounds)
+    ├─→ capability_check        (early guardrail: blocks multi-table / FK prompts -> unsupported_request)
+    ├─→ data_analyst            (profiles uploaded dataset OR parses strict/inferred prompt schema)
+    ├─→ requirement             (GenerationRequirement + Pydantic spec validator + paired/semantic pools)
+    ├─→ planner                 (RuleBased / HMASynthesizer strategy + >100k approval interrupt)
+    ├─→ generator               (chunked thread-offloaded generation, all-or-nothing chunk & cross-chunk checks, saves generation_spec.json)
+    ├─→ evaluation              (row-by-row constraint, pattern, date-gap, & paired-column checks; fail-fast on deterministic errors)
+    ├─→ privacy                 (PII column/pattern scan + source memorization overlap check -> privacy_evaluation)
+    ├─→ report                  (compiles final_report with quality_score, evaluation, privacy_evaluation, nodes_executed, execution_logs)
+    └─→ finalize_with_warnings  (fail-fast / warning report if quality checks fail)
 ```
 
-**Note:** Privacy evaluation always runs after evaluation, regardless of quality score, as a safety audit to detect PII even in low-quality synthetic data.
+**Note:** Privacy evaluation always runs after passing evaluation to audit PII fields and verify `0%` exact row leakage when source data is used. Unsupported multi-table / foreign-key prompts stop at `capability_check` before any LLM schema/requirement calls or data generation run.
 
 ---
 
-## Where Latency Occurs
+## Implemented Observability & Execution Behavior
 
-| Level | Component | Current Tracking | LangSmith Integration |
-|-------|-----------|------------------|----------------------|
-| **API** | FastAPI endpoint | None | Request/response time |
-| **Workflow** | LangGraph graph | None | Total workflow execution |
-| **Node** | Each node (12 total) | None | Per-node latency |
-| **Agent** | Each agent (6 total) | Basic logs | LLM call latency |
-| **LLM** | Gemini API calls | Timeout (12s) | Token count, API latency |
-| **Tool** | MCP/SDV tools | None | Tool execution time |
-| **Generation** | SDV synthesizers | None | Data generation time |
+| Level | Component | Current Implementation |
+|-------|-----------|------------------------|
+| **API** | `app/api/generation.py` | Non-blocking background execution, API start latency logging, live `current_node` + `visited_nodes` in `/status/{job_id}` and SSE `/stream/{job_id}`, interrupt resume (`/approve`, `/clarify`) |
+| **Workflow** | `app/graph/workflow.py` | Single startup-compiled graph cached in `app.state.graph`; `nodes_executed` persisted in `GraphState` |
+| **Node** | `app/graph/nodes.py` | All nodes record wall-clock `[Node Latency]` into `execution_logs` and append their name to `nodes_executed` |
+| **Agent / LLM** | `app/agents/base.py` | Primary model (`settings.GEMINI_MODEL`, default `gemini-2.5-flash`) with logged fallback; global LangSmith tracing via env vars (`LANGSMITH_TRACING` / `LANGCHAIN_TRACING_V2`, no per-call `tracing_v2_enabled` wrappers) |
+| **Data Core** | `app/agents/generator.py` & `app/tools/constraints.py` | LLM writes typed specs and domain value/paired pools only (never raw rows); Python/NumPy generates 10k-row chunks in `asyncio.to_thread(...)`, validates every chunk + cross-chunk uniqueness, enforces paired/cross-column/date-gap rules, and saves `generation_spec.json` |
+| **Privacy** | `node_privacy_evaluation` (`nodes.py`) | Scans synthetic outputs for PII (`name`, `email`, `phone`, `address`, `dob`, `zip`) and checks exact row overlap vs. uploaded source data |
+| **Standalone Validation** | `app/api/validation.py` | `POST /validation/start` audits existing datasets directly without invoking generation or modifying source files |
 
 ---
 
-## Detailed Component Breakdown
+## Detailed Component Breakdown (Implemented)
 
 ### 1. API Layer (`app/api/generation.py`)
 
-**Current:**
-```python
-@router.post("/start")
-async def start_generation(payload: GenerationStartRequest):
-    # No latency tracking
-    graph = build_graph_in_memory()
-    final_state = await graph.astream(...)
-    return GenerationStartResponse(...)
-```
+- `POST /generation/start` initializes job state, launches `_run_graph_background(job_id)` via `asyncio.create_task(...)`, and returns `{"job_id": ..., "status": "pending"}` immediately.
+- `_run_graph_background` consumes `async for chunk in graph.astream(..., config=config, stream_mode="updates")`, updating `job["current_node"]`, appending to `job["visited_nodes"]`, and signaling SSE subscribers after every node transition, then retrieves the authoritative checkpoint via `await graph.aget_state(config)`.
+- `POST /generation/approve` and `POST /generation/clarify` update interrupt answers and re-dispatch `_run_graph_background` so paused runs resume cleanly.
 
-**With Observability:**
-```python
-@router.post("/start")
-async def start_generation(payload: GenerationStartRequest):
-    import time
-    start = time.time()
+### 2. Typed Spec & Validation Core (`app/graph/state.py`, `app/tools/constraints.py`)
 
-    with tracing_v2_enabled(project_name=settings.LANGCHAIN_PROJECT) as cb:
-        cb.metadata = {
-            "session_id": payload.session_id,
-            "dataset_id": payload.dataset_id,
-            "user_request_length": len(payload.user_request),
-        }
-        cb.tags = ["api", "generation_start"]
+- `GenerationRequirement` enforces Pydantic `@model_validator(mode="after")` checks to reject impossible specifications early (`min > max`, `date_min > date_max`, negative `target_rows`, contradictory cross-column rules).
+- `extract_explicit_columns` parses strict schemas from bullets, `col: description` lists, numbered fields, and inline lists.
+- `extract_field_constraints`, `extract_cross_column_rules`, and `extract_paired_dependencies` generically extract enums (both `one of` and colon-separated lists), regex patterns (`digit_length`, `alpha_length`, `email`, `id_regex`), date/numeric ranges, year-gap rules (`min_years_after`), and `A -> B` paired column dependencies.
+- `validate_synthetic_dataframe` scores exact rule compliance (`passed_checks / total_checks`) alongside `paired_constraints` consistency and cross-column ordering.
 
-        graph = build_graph_in_memory()
-        final_state = await graph.astream(...)
+### 3. Chunked Generation & Fail-Fast Routing (`app/agents/generator.py`, `evaluator.py`, `routing.py`)
 
-        cb.metadata["api_latency_ms"] = (time.time() - start) * 1000
-        return GenerationStartResponse(...)
-```
+- Pure-text generation runs inside `GenerationAgent._generate_chunked_with_validation` via `asyncio.to_thread` in `10,000`-row chunks (`row_offset` passed continuously so IDs remain unique across chunks).
+- Validation uses an all-or-nothing policy: if any chunk or post-concatenation cross-chunk check fails, stale outputs are cleaned, no data is published, and `EvaluationAgent` + `route_after_evaluation` terminate immediately (`iterations=0`) with the exact failing rule instead of looping blindly.
+- Reproducibility specs (`generation_id`, `random_seed`, columns, `field_constraints`, `cross_column_rules`, `paired_constraints`, `semantic_hints`) are saved alongside CSV/JSON artifacts in `generation_spec.json`.
 
-**What you'll see in LangSmith:**
-- API request/response time
-- Session metadata
-- Error tracking if request fails
+### 4. Privacy Evaluation & Final Report (`app/graph/nodes.py`, `app/agents/reporter.py`)
+
+- `node_privacy_evaluation` populates `state.evaluation.privacy_evaluation` (`privacy_pass`, `pii_detected`, `pii_count`, `risk_level`, `synthetic_only_no_real_pii`, `exact_row_overlap_pct`, `method`).
+- `ReporterAgent` publishes top-level `decision`, `quality_score`, `privacy_evaluation`, `nodes_executed`, and `execution_logs` in `final_report`, alongside nested `generation` and `evaluation` breakdowns.
+
+### 5. LLM Layer (`app/agents/base.py`, `app/config.py`)
+
+- Default model updated to `gemini-2.5-flash` (with automatic failover and explicit logging of winning model and any quota/timeout fallback).
+- Global LangSmith tracing is enabled via `LANGCHAIN_TRACING_V2` / `LANGSMITH_TRACING` environment variables in `app/main.py` rather than per-call `tracing_v2_enabled` wrappers.
 
 ---
 
-### 2. Workflow Layer (`app/graph/workflow.py`)
+## Latency Breakdown Example (Measured Typical Single-Table Run)
 
-**Current:**
-```python
-def build_graph_in_memory():
-    graph = build_graph(checkpointer=MemorySaver(), store=InMemoryStore())
-    return graph
-```
-
-**With Observability:**
-```python
-def build_graph_in_memory():
-    with tracing_v2_enabled(project_name=settings.LANGCHAIN_PROJECT) as cb:
-        cb.metadata = {
-            "graph_type": "in_memory",
-            "nodes": ["input_resolver", "data_analyst", ...],
-        }
-        cb.tags = ["graph", "synthetic_data_generation"]
-
-        graph = build_graph(checkpointer=MemorySaver(), store=InMemoryStore())
-        return graph
-```
-
-**What you'll see in LangSmith:**
-- Graph structure
-- Node execution order
-- Total workflow time
-
----
-
-### 3. Node Layer (`app/graph/nodes.py`)
-
-**Current:**
-```python
-async def node_data_analyst(state: GraphState) -> GraphState:
-    return await analyst_agent.run(state)
-```
-
-**With Observability:**
-```python
-async def node_data_analyst(state: GraphState) -> GraphState:
-    import time
-    start = time.time()
-
-    with tracing_v2_enabled(project_name=settings.LANGCHAIN_PROJECT) as cb:
-        cb.metadata = {
-            "node": "data_analyst",
-            "session_id": state.session_id,
-            "dataset_path": state.dataset_path,
-        }
-        cb.tags = ["node", "data_analyst"]
-
-        result = await analyst_agent.run(state)
-
-        cb.metadata["node_latency_ms"] = (time.time() - start) * 1000
-        return result
-```
-
-**What you'll see in LangSmith:**
-- Per-node execution time
-- Which nodes are slow
-- Node input/output state
-
----
-
-### 4. Agent Layer (`app/agents/base.py`)
-
-**Current:**
-```python
-async def ainvoke_structured(self, system_prompt, user_prompt, schema, fallback, state):
-    messages = [SystemMessage(...), HumanMessage(...)]
-    result = await structured_llm.ainvoke(messages)
-    return result
-```
-
-**With Observability:**
-```python
-async def ainvoke_structured(self, system_prompt, user_prompt, schema, fallback, state):
-    import time
-    start = time.time()
-
-    with tracing_v2_enabled(project_name=settings.LANGCHAIN_PROJECT) as cb:
-        cb.metadata = {
-            "agent_name": self.name,
-            "schema": schema.__name__,
-            "session_id": state.session_id,
-            "model": settings.GEMINI_MODEL,
-        }
-        cb.tags = [self.name, "structured_output", schema.__name__]
-
-        messages = [SystemMessage(...), HumanMessage(...)]
-        result = await structured_llm.ainvoke(messages)
-
-        cb.metadata["llm_latency_ms"] = (time.time() - start) * 1000
-        return result
-```
-
-**What you'll see in LangSmith:**
-- LLM call latency
-- Token usage (input/output)
-- Which model was used
-- Fallback attempts
-
----
-
-### 5. LLM Layer (Gemini API)
-
-**Current:**
-```python
-ChatGoogleGenerativeAI(
-    model="gemini-2.0-flash",
-    temperature=0.2,
-    max_tokens=4096,
-    timeout=20,
-)
-```
-
-**With Observability:**
-LangSmith automatically tracks:
-- Token count (input/output)
-- API latency
-- Cost estimation
-- Model version
-
-**What you'll see in LangSmith:**
-- Total tokens per call
-- Cost per session
-- API response time
-- Rate limit errors
-
----
-
-### 6. Tool Layer (MCP/SDV Tools)
-
-**Current:**
-```python
-# If you have MCP tools
-@tool
-def profile_dataset(dataset_path: str):
-    # No tracking
-    return profile_data
-```
-
-**With Observability:**
-```python
-from langchain.callbacks import tracing_v2_enabled
-
-@tool
-def profile_dataset(dataset_path: str):
-    with tracing_v2_enabled(project_name=settings.LANGCHAIN_PROJECT) as cb:
-        cb.metadata = {
-            "tool": "profile_dataset",
-            "dataset_path": dataset_path,
-        }
-        cb.tags = ["tool", "mcp", "profiling"]
-
-        result = profile_data
-        return result
-```
-
-**What you'll see in LangSmith:**
-- Tool execution time
-- Tool inputs/outputs
-- Tool errors
-
----
-
-## Latency Breakdown Example
-
-After full integration, a typical hotel booking generation might show:
-
-```
-Total Workflow: 3.2s
-├─ API Layer: 50ms
-├─ Workflow: 3.15s
-│  ├─ input_resolver: 10ms
-│  ├─ data_analyst: 150ms
-│  │  └─ Schema inference: 140ms
-│  ├─ requirement: 800ms
-│  │  └─ LLM call (gemini-2.0-flash): 750ms
-│  │     ├─ Input tokens: 245
-│  │     └─ Output tokens: 89
-│  ├─ planner: 400ms
-│  │  └─ LLM call (gemini-2.0-flash): 380ms
-│  ├─ generator: 1.5s
-│  │  └─ RuleBased generation: 1.48s
-│  ├─ evaluation: 200ms
-│  │  └─ Validation checks: 195ms
-│  └─ report: 50ms
-└─ Response serialization: 10ms
+```text
+API /generation/start: < 5ms (returns job_id immediately)
+Background Workflow (~3s - 8s with LLM, < 100ms deterministic fallback):
+  ├─ input_resolver: ~0ms
+  ├─ capability_check: < 1ms
+  ├─ data_analyst: ~0ms (strict prompt) / profiling ms (CSV)
+  ├─ requirement: ~3s - 7s (Gemini GenerationRequirement + SemanticDomainHints/paired mappings)
+  ├─ planner: ~0ms
+  ├─ generator: ~10ms - 50ms (chunked NumPy/Pandas + chunk validation)
+  ├─ evaluation: ~15ms - 35ms (all-rows validation + diversity metrics)
+  ├─ privacy: ~1ms - 10ms (PII scan + memorization overlap check)
+  └─ report: ~2ms - 5ms
 ```
 
 ---

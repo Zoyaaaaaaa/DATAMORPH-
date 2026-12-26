@@ -217,6 +217,20 @@ def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[s
                     fc["unique"] = True
                     # Mark that we have an explicit ID format to prevent override
                     fc["_explicit_id_format"] = True
+                else:
+                    m_fmt_words = re.search(
+                        r"format\s+([A-Za-z]{1,15}[-_]?)\s+followed\s+by\s+(\d{1,2})\s+digits?\b",
+                        line,
+                        re.IGNORECASE,
+                    )
+                    if m_fmt_words:
+                        prefix = m_fmt_words.group(1)
+                        width = int(m_fmt_words.group(2))
+                        fc["id_prefix"] = prefix
+                        fc["id_width"] = width
+                        fc["id_regex"] = rf"^{re.escape(prefix)}\d{{{width}}}$"
+                        fc["unique"] = True
+                        fc["_explicit_id_format"] = True
 
             # 2. Allowed categorical values
             m_enum = re.search(
@@ -419,21 +433,25 @@ def extract_paired_dependencies(text: str, columns: List[str]) -> List[Dict[str,
 
         if len(mentions) >= 2:
             # Determine source (key) -> target order:
-            # If line starts with "- target_col: ... matching source_col", key is source_col
+            # If line starts with "target_col: ... match(es/ing) ... source_col", key is source_col
             col_a, col_b = mentions[0][1], mentions[1][1]
-            if re.search(rf"\b{re.escape(col_a.lower())}\b.*\bmatching\b.*\b{re.escape(col_b.lower())}\b", line_lower):
+            if re.search(rf"\b{re.escape(col_a.lower())}\b.*\b(?:must\s+)?match(?:es|ing)?\b(?:\s+the)?\s+\b{re.escape(col_b.lower())}\b", line_lower):
                 key_col, val_col = col_b, col_a
             else:
                 key_col, val_col = col_a, col_b
 
             entry = deps.setdefault((key_col, val_col), {"columns": [key_col, val_col], "mapping": {}, "source": "prompt"})
 
-            # Extract any explicit "LeftVal -> RightVal" examples on the same line
-            for m_pair in re.finditer(r"([A-Za-z0-9 .'-]{2,35}?)\s*->\s*([A-Za-z0-9 .'-]{1,25})(?=[,);\n]|$)", line):
+            # Extract any explicit "LeftVal -> RightVal" (or "LeftVal -> V1/V2/V3") examples on the same line
+            for m_pair in re.finditer(r"([A-Za-z0-9 .'-]{2,35}?)\s*->\s*([A-Za-z0-9 /.'-]{1,80})(?=[,);\n]|$)", line):
                 src_v = re.sub(r"^(?:e\.g\.|for example|such as)\s*[,:]?\s*", "", m_pair.group(1).strip(), flags=re.IGNORECASE).strip()
-                tgt_v = m_pair.group(2).strip()
-                if src_v and tgt_v:
-                    entry["mapping"][src_v] = tgt_v
+                tgt_raw = m_pair.group(2).strip()
+                if src_v and tgt_raw:
+                    if "/" in tgt_raw:
+                        opts = [o.strip() for o in tgt_raw.split("/") if o.strip()]
+                        entry["mapping"][src_v] = opts if len(opts) > 1 else (opts[0] if opts else tgt_raw)
+                    else:
+                        entry["mapping"][src_v] = tgt_raw
 
     return list(deps.values())
 
@@ -654,8 +672,11 @@ def validate_synthetic_dataframe(
         for idx in df.index:
             kv = _format_cell_for_pattern(df.loc[idx, k_col])
             vv = _format_cell_for_pattern(df.loc[idx, v_col])
-            if kv in mapping and vv != str(mapping[kv]):
-                mismatches.append((_to_python_type(idx), kv, vv, mapping[kv]))
+            if kv in mapping:
+                expected = mapping[kv]
+                allowed_targets = {str(x) for x in expected} if isinstance(expected, (list, tuple, set)) else {str(expected)}
+                if vv not in allowed_targets:
+                    mismatches.append((_to_python_type(idx), kv, vv, expected))
         ok = len(mismatches) == 0
         checks.append({"check": f"paired:{k_col}->{v_col}", "passed": ok})
         if not ok:
