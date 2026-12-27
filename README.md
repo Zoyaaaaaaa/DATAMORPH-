@@ -2,7 +2,7 @@
 
 Agentic platform for intelligent synthetic dataset generation, validation, and refinement.
 
-**LangGraph is the brain. MCP is the tool integration layer. SDV is the synthetic data engine. DeepEval evaluates agent behavior. PostgreSQL persists state and memory.**
+The repository includes a local FastAPI/LangGraph prototype with deterministic generation and validation paths. PostgreSQL, Redis, S3, MCP, and LLM integrations are optional configuration points; the local API described below keeps session, dataset, and job registries in process memory.
 
 ## Architecture
 
@@ -14,11 +14,12 @@ Agentic platform for intelligent synthetic dataset generation, validation, and r
 | Generation engine | SDV (HMASynthesizer, CTGAN, TVAE, GaussianCopula) |
 | Agent evaluation | DeepEval |
 | Data quality | SDMetrics, Pandera, SciPy, Scikit-learn |
-| Backend | FastAPI + SQLAlchemy (PostgreSQL) |
-| Memory | LangGraph Postgres checkpointer + PostgresStore |
-| Streaming | SSE |
-| Storage | S3 / MinIO |
-| Jobs | Redis |
+| Backend | FastAPI; SQLAlchemy/PostgreSQL models are not wired into the local API |
+| Memory | In-memory LangGraph checkpointer/store in local mode |
+| Job updates | SSE API endpoint; browser UI polls authenticated status |
+| Storage | Local filesystem in local mode; S3/MinIO settings are not wired into these routes |
+| Jobs | In-process background tasks; Redis settings are not wired into the local API |
+| API access | Configured bearer token mapped to one local owner |
 
 ## Repository layout
 
@@ -41,29 +42,23 @@ cp .env.example .env
 # Add your GEMINI_API_KEY to .env
 uv sync
 
-# 2. Run your existing SDV MCP server (separate terminal)
-cd C:\Users\Os\Documents\PP\MCP\svd-mcp
-uv run server.py
+# 2. Generate a long random token and put it in backend/.env as API_ACCESS_TOKEN.
+#    Example token-generation command:
+python -c "import secrets; print(secrets.token_urlsafe(32))"
 
-# 3. Start the backend
-cd backend
+# 3. Start the backend (from the backend directory)
 uv run uvicorn app.main:app --reload --port 8000
 
-# 4. Open the frontend
-open frontend/index.html   # or serve with any static server
+# 4. Open http://127.0.0.1:8000 and enter the token in the UI.
 ```
 
 ## End-to-end flow
 
-1. Create a session → upload a CSV/Excel/JSON dataset
-2. Chat: "Generate 50,000 more records. Increase failed transactions to 20%..."
-3. Data Analyst profiles the dataset (deterministic)
-4. Requirement Agent translates intent into a formal spec
-5. Planner selects a generation strategy (HMASynthesizer for multi-table, etc.)
-6. Generation Agent invokes your SDV MCP tools (`sdv_generate`, etc.)
-7. Evaluation Agent runs SDV/SDMetrics/Pandera checks
-8. Refinement loop if quality is below threshold
-9. Reporting Agent produces final report + download
+1. Authenticate with the locally configured bearer token; the browser retains it in memory only.
+2. Create a session and upload/paste a CSV, JSON, or Excel dataset.
+3. Generate one table using the deterministic local fallback or configured integrations.
+4. Evaluate output constraints and run a heuristic privacy overlap check before preview/download.
+5. Download only when the final report allows output.
 
 ## Evaluation
 
@@ -72,8 +67,17 @@ cd evals/deepeval
 uv run pytest test_agents.py   # agent unit evaluations (DeepEval)
 ```
 
+## Render demo deployment
+
+The repo includes a Render Blueprint and Docker build for a single-origin demo. See [Deploy on Render](docs/DEPLOY_ON_RENDER.md) for setup, token configuration, smoke-test steps, and free-tier limitations. Use sample or disposable data only; the free service does not provide durable local file storage or persistent in-memory sessions.
+
 ## Notes
 
-- The existing SDV MCP server at `C:\Users\Os\Documents\PP\MCP\svd-mcp` is extended with new tools (`inspect_dataset`, `profile_dataset`, `infer_metadata`, `sdv_generate_with_config`, etc.) while keeping `sdv_generate`, `sdv_evaluate`, `sdv_visualize` fully compatible.
-- Without a `GEMINI_API_KEY`, all agents run in deterministic fallback mode so you can test the full workflow locally.
-- PostgreSQL checkpointer/PostgresStore are used when `DATABASE_URL` is set; otherwise in-memory fallbacks are used.
+- Configure a non-empty `API_ACCESS_TOKEN` before using any API routes other than `/` and `/health`. The default owner is a single local owner, not a multi-user identity provider.
+- Set `ALLOWED_ORIGINS` to the exact browser origins you use. CORS is not an authentication mechanism.
+- Limits default to 1,000,000 generated rows, 25 MiB uploads/paste payloads, 1,000,000 input rows, 500 input columns, and 64 KiB prompts. Input dimensions are checked after parsing; do not treat these values as a memory-safe admission-control system for hostile traffic.
+- Field-specific numeric ranges must be unambiguous. If a prompt associates ranges with multiple fields ambiguously, the requirement stage stops rather than silently applying a range incorrectly.
+- Exact source-row overlap or reuse of detected source identifier values blocks the output. Generated PII-like columns can be allowed with a warning; the heuristic is not an anonymization or re-identification guarantee.
+- Sessions, datasets, jobs, and graph checkpoints remain process-local and are lost on restart. Do not deploy multiple workers or expose this prototype to untrusted users or regulated data without durable storage, isolation, and operational controls.
+- The browser token is held in JavaScript memory only; do not serve the UI over an untrusted network. A single shared bearer token is not suitable for public or multi-tenant deployment.
+- Model-backed generation, outbound data processing, and tracing have separate privacy implications. Review the chosen provider configuration before sending confidential data to external services.

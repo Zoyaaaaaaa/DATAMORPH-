@@ -21,6 +21,14 @@ class Settings(BaseSettings):
     SECRET_KEY: str = Field(default="dev-secret-change-in-production")
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 7
+    API_ACCESS_TOKEN: str = Field(default="")
+    API_OWNER_ID: str = Field(default="local")
+    ALLOWED_ORIGINS: list[str] = Field(
+        default_factory=lambda: [
+            "http://localhost:8000",
+            "http://127.0.0.1:8000",
+        ]
+    )
 
     # --- LLM (Gemini) ---
     GEMINI_API_KEY: str = Field(default="")
@@ -65,6 +73,10 @@ class Settings(BaseSettings):
 
     # --- Generation limits ---
     MAX_GENERATION_ROWS: int = Field(default=1_000_000)
+    MAX_UPLOAD_BYTES: int = Field(default=25 * 1024 * 1024)
+    MAX_INPUT_ROWS: int = Field(default=1_000_000)
+    MAX_INPUT_COLUMNS: int = Field(default=500)
+    MAX_PROMPT_BYTES: int = Field(default=64 * 1024)
     MAX_ITERATIONS: int = Field(default=5)
     TOOL_CALL_BUDGET: int = Field(default=50)
     QUALITY_THRESHOLD: float = Field(default=0.80)

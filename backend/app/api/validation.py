@@ -7,42 +7,29 @@ import pandas as pd
 import numpy as np
 from pathlib import Path
 from typing import Optional, List, Dict, Any
-from fastapi import APIRouter, HTTPException, Response, Body
+from fastapi import APIRouter, Depends, HTTPException, Response
+from pydantic import BaseModel
 
-from app.config import settings
-from app.api.datasets import _datasets
-from app.tools.constraints import validate_synthetic_dataframe, extract_field_constraints, extract_cross_column_rules
+from app.api.datasets import get_owned_dataset
+from app.security import require_api_token
+from app.tools.constraints import validate_synthetic_dataframe
 
 
-class NumpyEncoder(json.JSONEncoder):
-    """Custom JSON encoder for numpy types with nested structure support."""
-    def default(self, obj):
-        if isinstance(obj, (np.integer, np.int64, np.int32)):
-            return int(obj)
-        elif isinstance(obj, (np.floating, np.float64, np.float32)):
-            if np.isnan(obj):
-                return None  # Convert NaN to JSON null
-            return float(obj)
-        elif isinstance(obj, np.ndarray):
-            return [self.default(x) for x in obj]  # Recursively handle array elements
-        elif isinstance(obj, bool) and isinstance(obj, np.bool_):
-            return bool(obj)
-        return super().default(obj)
+class ValidationRequest(BaseModel):
+    dataset_id: str
+    constraints: Dict[str, Any]
 
 router = APIRouter(prefix="/validation", tags=["validation"])
 
 
-def _load_dataset(dataset_id: str) -> pd.DataFrame:
+def _load_dataset(dataset_id: str, owner_id: str) -> pd.DataFrame:
     """Load dataset from disk (CSV or JSON)."""
-    if dataset_id not in _datasets:
-        raise HTTPException(status_code=404, detail=f"Dataset {dataset_id} not found")
-
-    dataset_info = _datasets[dataset_id]
+    dataset_info = get_owned_dataset(dataset_id, owner_id)
     file_path = dataset_info["storage_path"]
     file_format = dataset_info.get("file_format", "csv")
 
     if not Path(file_path).exists():
-        raise HTTPException(status_code=404, detail=f"Dataset file not found: {file_path}")
+        raise HTTPException(status_code=404, detail="Dataset file not found")
 
     if file_format == "csv":
         df = pd.read_csv(file_path)
@@ -138,30 +125,21 @@ def _extract_violations(df: pd.DataFrame, required_columns: List[str], field_con
         if "min" in fc or "max" in fc:
             min_val = fc.get("min")
             max_val = fc.get("max")
+            numeric_values = pd.to_numeric(df[col], errors="coerce")
+            bad_range = numeric_values.isna()
             if min_val is not None:
-                bad_mask = df[col] < min_val
-                for idx in df[bad_mask].index:
-                    record_id = df.loc[idx, id_col]
-                    actual_val = df.loc[idx, col]
-                    violations.append({
-                        "record_id": str(record_id),
-                        "field": col,
-                        "actual_value": actual_val,
-                        "expected": f">={min_val}",
-                        "violation_type": "range_violation"
-                    })
+                bad_range |= numeric_values < min_val
             if max_val is not None:
-                bad_mask = df[col] > max_val
-                for idx in df[bad_mask].index:
-                    record_id = df.loc[idx, id_col]
-                    actual_val = df.loc[idx, col]
-                    violations.append({
-                        "record_id": str(record_id),
-                        "field": col,
-                        "actual_value": actual_val,
-                        "expected": f"<={max_val}",
-                        "violation_type": "range_violation"
-                    })
+                bad_range |= numeric_values > max_val
+            for idx in df[bad_range].index:
+                record_id = df.loc[idx, id_col]
+                violations.append({
+                    "record_id": str(record_id),
+                    "field": col,
+                    "actual_value": df.loc[idx, col],
+                    "expected": f"between {min_val} and {max_val}",
+                    "violation_type": "range_violation",
+                })
 
     # Check for allowed values violations
     for col, fc in field_constraints.items():
@@ -185,7 +163,10 @@ def _extract_violations(df: pd.DataFrame, required_columns: List[str], field_con
 
 
 @router.post("/start")
-async def start_validation(request: Dict[str, Any]):
+async def start_validation(
+    payload: ValidationRequest,
+    owner_id: str = Depends(require_api_token),
+):
     """
     Validate an existing dataset against constraints without generating new data.
 
@@ -193,10 +174,10 @@ async def start_validation(request: Dict[str, Any]):
     """
     try:
         # Load dataset
-        df = _load_dataset(request["dataset_id"])
+        df = _load_dataset(payload.dataset_id, owner_id)
 
         # Convert constraints
-        required_columns, field_constraints, cross_column_rules = _convert_constraints(request["constraints"])
+        required_columns, field_constraints, cross_column_rules = _convert_constraints(payload.constraints)
 
         # Validate using existing deterministic validation logic
         validation_result = validate_synthetic_dataframe(

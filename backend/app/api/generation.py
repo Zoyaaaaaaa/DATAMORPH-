@@ -9,13 +9,16 @@ from uuid import uuid4
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse, FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.config import settings
 from app.graph.state import GraphState
 from app.api.datasets import _datasets
+from app.api.datasets import _validate_dataset_shape, get_owned_dataset
+from app.api.sessions import get_owned_session
+from app.security import require_api_token
 from app.tools.profiling import local_inspect_dataset
 
 router = APIRouter(prefix="/generation", tags=["generation"])
@@ -28,8 +31,8 @@ _job_events: dict = {}
 class GenerationStartRequest(BaseModel):
     session_id: str
     dataset_id: Optional[str] = None
-    user_request: str
-    target_rows: Optional[int] = None
+    user_request: str = Field(min_length=1)
+    target_rows: Optional[int] = Field(default=None, gt=0)
 
 
 class GenerationStartResponse(BaseModel):
@@ -47,35 +50,38 @@ class ApprovalSubmit(BaseModel):
     approved: bool
 
 
-async def _resolve_dataset_path(dataset_id: Optional[str]) -> Optional[str]:
-    """Resolve dataset path by querying the datasets API."""
-    if not dataset_id:
-        return None
-    try:
-        import httpx
-        async with httpx.AsyncClient() as client:
-            r = await client.get(
-                f"http://127.0.0.1:8000/datasets/{dataset_id}", timeout=5.0
-            )
-            if r.status_code == 200:
-                return r.json().get("path")
-    except Exception:  # noqa: BLE001
-        pass
-    return None
+def get_owned_job(job_id: str, owner_id: str) -> dict:
+    job = _jobs.get(job_id)
+    if not job or job.get("owner_id") != owner_id:
+        raise HTTPException(status_code=404, detail="Job not found")
+    get_owned_session(job["session_id"], owner_id)
+    return job
 
 
 @router.post("/start", response_model=GenerationStartResponse)
-async def start_generation(payload: GenerationStartRequest, request: Request):
+async def start_generation(
+    payload: GenerationStartRequest,
+    request: Request,
+    owner_id: str = Depends(require_api_token),
+):
     """Start generation and return job_id immediately. Generation runs in background."""
     start_time = time.time()
     try:
         import re
 
+        if len(payload.user_request.encode("utf-8")) > settings.MAX_PROMPT_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Prompt exceeds the {settings.MAX_PROMPT_BYTES:,}-byte limit.",
+            )
+        get_owned_session(payload.session_id, owner_id)
+
         dataset_path = None
-        if payload.dataset_id and payload.dataset_id in _datasets:
-            dataset_path = _datasets[payload.dataset_id]["storage_path"]
-        elif payload.dataset_id:
-            dataset_path = await _resolve_dataset_path(payload.dataset_id)
+        if payload.dataset_id:
+            dataset = get_owned_dataset(payload.dataset_id, owner_id)
+            if dataset["session_id"] != payload.session_id:
+                raise HTTPException(status_code=404, detail="Dataset not found")
+            dataset_path = dataset["storage_path"]
 
         # Smart fallback: if no dataset attached, check if user pasted JSON array inline
         if not dataset_path:
@@ -85,6 +91,11 @@ async def start_generation(payload: GenerationStartRequest, request: Request):
                     raw_json = match.group(1)
                     parsed = json.loads(raw_json)
                     if isinstance(parsed, list) and len(parsed) > 0 and isinstance(parsed[0], dict):
+                        if len(raw_json.encode("utf-8")) > settings.MAX_UPLOAD_BYTES:
+                            raise HTTPException(
+                                status_code=413,
+                                detail=f"Inline dataset exceeds the {settings.MAX_UPLOAD_BYTES:,}-byte limit.",
+                            )
                         auto_id = str(uuid4())
                         save_dir = settings.UPLOAD_DIR / payload.session_id
                         save_dir.mkdir(parents=True, exist_ok=True)
@@ -92,6 +103,7 @@ async def start_generation(payload: GenerationStartRequest, request: Request):
                         with open(save_file, "w", encoding="utf-8") as f:
                             f.write(raw_json)
                         inspect = local_inspect_dataset(str(save_file))
+                        _validate_dataset_shape(inspect)
                         _datasets[auto_id] = {
                             "id": auto_id,
                             "session_id": payload.session_id,
@@ -106,13 +118,21 @@ async def start_generation(payload: GenerationStartRequest, request: Request):
                         }
                         payload.dataset_id = auto_id
                         dataset_path = str(save_file)
-                except Exception:
-                    pass
+                except HTTPException:
+                    raise
+                except (json.JSONDecodeError, ValueError) as exc:
+                    raise HTTPException(status_code=400, detail=f"Invalid inline JSON data: {exc}")
 
-        # Inferred target rows
-        if not payload.target_rows:
+        # An explicit API field takes precedence over a target parsed from natural language.
+        target_rows = payload.target_rows
+        if target_rows is None:
             from app.tools.constraints import extract_target_rows
-            payload.target_rows = extract_target_rows(payload.user_request)
+            target_rows = extract_target_rows(payload.user_request)
+        if target_rows is not None and target_rows > settings.MAX_GENERATION_ROWS:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Requested row count exceeds the {settings.MAX_GENERATION_ROWS:,}-row generation limit.",
+            )
 
         job_id = str(uuid4())
 
@@ -121,14 +141,14 @@ async def start_generation(payload: GenerationStartRequest, request: Request):
             user_request=payload.user_request,
             dataset_path=dataset_path,
             dataset_id=payload.dataset_id,
-            thread_id=payload.session_id,
+            thread_id=job_id,
+            requested_target_rows=target_rows,
+            max_iterations=settings.MAX_ITERATIONS,
         )
-        if payload.target_rows:
-            state.max_iterations = 5
 
         # Use shared graph from app.state (built once at startup)
         graph = request.app.state.graph
-        config = {"configurable": {"thread_id": payload.session_id}}
+        config = {"configurable": {"thread_id": job_id}}
 
         # Initialize job as pending, run in background
         job = {
@@ -137,6 +157,7 @@ async def start_generation(payload: GenerationStartRequest, request: Request):
             "config": config,
             "state": state.model_dump(mode="json"),
             "session_id": payload.session_id,
+            "owner_id": owner_id,
             "current_node": "input_resolver",
             "visited_nodes": [],
             "interrupting": False,
@@ -155,6 +176,8 @@ async def start_generation(payload: GenerationStartRequest, request: Request):
         print(f"[API Latency] generation/start: {api_latency_ms:.2f}ms")
 
         return GenerationStartResponse(job_id=job_id, status="pending")
+    except HTTPException:
+        raise
     except Exception as exc:  # noqa: BLE001
         import traceback
         traceback.print_exc()
@@ -237,9 +260,11 @@ async def _run_graph_background(job_id: str):
 
 
 @router.get("/stream/{job_id}")
-async def stream_generation(job_id: str):
-    if job_id not in _jobs:
-        raise HTTPException(status_code=404, detail="Job not found")
+async def stream_generation(
+    job_id: str,
+    owner_id: str = Depends(require_api_token),
+):
+    _job = get_owned_job(job_id, owner_id)
 
     async def event_generator():
         while True:
@@ -270,10 +295,11 @@ async def stream_generation(job_id: str):
 
 
 @router.get("/status/{job_id}")
-async def generation_status(job_id: str):
-    job = _jobs.get(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
+async def generation_status(
+    job_id: str,
+    owner_id: str = Depends(require_api_token),
+):
+    job = get_owned_job(job_id, owner_id)
     state = job.get("state") or {}
     # Include nodes_executed from state for proper workflow tracking
     nodes_executed = state.get("nodes_executed") or job.get("visited_nodes") or []
@@ -285,15 +311,17 @@ async def generation_status(job_id: str):
         "nodes_executed": nodes_executed,
         "interrupting": job.get("interrupting", False),
         "interrupt_reason": job.get("interrupt_reason"),
+        "error": job.get("error"),
         "state": state,
     }
 
 
 @router.post("/clarify")
-async def submit_clarification(payload: ClarificationSubmit):
-    job = _jobs.get(payload.job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
+async def submit_clarification(
+    payload: ClarificationSubmit,
+    owner_id: str = Depends(require_api_token),
+):
+    job = get_owned_job(payload.job_id, owner_id)
     state_dict = job.get("state") or {}
     state_dict["user_clarification_answer"] = payload.answer
     state_dict["user_request"] = f"{state_dict.get('user_request', '')}\nClarification: {payload.answer}".strip()
@@ -309,10 +337,11 @@ async def submit_clarification(payload: ClarificationSubmit):
 
 
 @router.post("/approve")
-async def submit_approval(payload: ApprovalSubmit):
-    job = _jobs.get(payload.job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
+async def submit_approval(
+    payload: ApprovalSubmit,
+    owner_id: str = Depends(require_api_token),
+):
+    job = get_owned_job(payload.job_id, owner_id)
     state_dict = job.get("state") or {}
     state_dict["user_approved"] = payload.approved
     job["state"] = state_dict
@@ -330,11 +359,15 @@ async def submit_approval(payload: ApprovalSubmit):
 
 
 @router.get("/{job_id}/download")
-async def download_synthetic(job_id: str, format: str = "csv"):
-    job = _jobs.get(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
+async def download_synthetic(
+    job_id: str,
+    format: str = "csv",
+    owner_id: str = Depends(require_api_token),
+):
+    job = get_owned_job(job_id, owner_id)
     report = job.get("final_report") or {}
+    if report.get("decision") != "pass" or not report.get("evaluation", {}).get("privacy_pass", False):
+        raise HTTPException(status_code=403, detail="This job has no approved output available.")
     generation = report.get("generation") or {}
     output_path = generation.get("output_path")
     if not output_path:
@@ -356,11 +389,14 @@ async def download_synthetic(job_id: str, format: str = "csv"):
 
 
 @router.get("/{job_id}/preview")
-async def preview_synthetic(job_id: str):
-    job = _jobs.get(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
+async def preview_synthetic(
+    job_id: str,
+    owner_id: str = Depends(require_api_token),
+):
+    job = get_owned_job(job_id, owner_id)
     report = job.get("final_report") or {}
+    if report.get("decision") != "pass" or not report.get("evaluation", {}).get("privacy_pass", False):
+        raise HTTPException(status_code=403, detail="This job has no approved output available.")
     generation = report.get("generation") or {}
     output_path = generation.get("output_path")
     if not output_path:

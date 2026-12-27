@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 
 from app.agents.base import BaseAgent
+from app.config import settings
 from app.graph.state import GraphState, GenerationRequirement
 
 logger = logging.getLogger(__name__)
@@ -53,6 +54,7 @@ class RequirementAgent(BaseAgent):
         )
 
         from app.tools.constraints import (
+            AmbiguousConstraintError,
             extract_cross_column_rules,
             extract_explicit_columns,
             extract_field_constraints,
@@ -60,7 +62,20 @@ class RequirementAgent(BaseAgent):
             extract_target_rows,
         )
 
-        inferred_target_rows = extract_target_rows(state.user_request)
+        inferred_target_rows = (
+            state.requested_target_rows
+            if state.requested_target_rows is not None
+            else extract_target_rows(state.user_request)
+        )
+        if inferred_target_rows is not None and not (
+            1 <= inferred_target_rows <= settings.MAX_GENERATION_ROWS
+        ):
+            state.error = (
+                f"Requested row count must be between 1 and "
+                f"{settings.MAX_GENERATION_ROWS:,}."
+            )
+            state.next_agent = "end"
+            return state
 
         # Determine schema columns & explicit field constraints
         cols: list[str] = []
@@ -71,9 +86,14 @@ class RequirementAgent(BaseAgent):
         if not cols:
             cols, is_strict_schema = extract_explicit_columns(state.user_request)
 
-        parsed_field_constraints = extract_field_constraints(state.user_request, cols)
-        parsed_cross_rules = extract_cross_column_rules(state.user_request, cols)
-        parsed_paired_deps = extract_paired_dependencies(state.user_request, cols)
+        try:
+            parsed_field_constraints = extract_field_constraints(state.user_request, cols)
+            parsed_cross_rules = extract_cross_column_rules(state.user_request, cols)
+            parsed_paired_deps = extract_paired_dependencies(state.user_request, cols)
+        except AmbiguousConstraintError as exc:
+            state.error = str(exc)
+            state.next_agent = "end"
+            return state
         required_cols = cols if (is_strict_schema or not state.dataset_path) else []
 
         req_lower = state.user_request.lower()
@@ -111,14 +131,28 @@ class RequirementAgent(BaseAgent):
                 req.target_rows = inferred_target_rows
             elif not req.target_rows:
                 req.target_rows = 25
+            if req.target_rows is None or not (
+                1 <= req.target_rows <= settings.MAX_GENERATION_ROWS
+            ):
+                state.error = (
+                    f"Requested row count must be between 1 and "
+                    f"{settings.MAX_GENERATION_ROWS:,}."
+                )
+                state.next_agent = "end"
+                return state
 
             if required_cols and (is_strict_schema or not req.required_columns):
                 req.required_columns = required_cols
             if req.required_columns and len(req.required_columns) > len(cols):
                 cols = list(req.required_columns)
-                parsed_field_constraints = extract_field_constraints(state.user_request, cols)
-                parsed_cross_rules = extract_cross_column_rules(state.user_request, cols)
-                parsed_paired_deps = extract_paired_dependencies(state.user_request, cols)
+                try:
+                    parsed_field_constraints = extract_field_constraints(state.user_request, cols)
+                    parsed_cross_rules = extract_cross_column_rules(state.user_request, cols)
+                    parsed_paired_deps = extract_paired_dependencies(state.user_request, cols)
+                except AmbiguousConstraintError as exc:
+                    state.error = str(exc)
+                    state.next_agent = "end"
+                    return state
 
             if parsed_field_constraints:
                 merged_fc = dict(req.field_constraints or {})
@@ -191,7 +225,7 @@ class RequirementAgent(BaseAgent):
         except Exception as exc:  # noqa: BLE001
             logger.exception("Requirement Agent failed")
             state.error = f"Requirement Agent error: {exc}"
-            state.next_agent = "planner"  # proceed with defaults
+            state.next_agent = "end"
 
         return state
 

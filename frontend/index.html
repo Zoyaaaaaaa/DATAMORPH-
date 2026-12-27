@@ -74,6 +74,11 @@
   .brand-text p { font-size: 0.78rem; color: var(--text-secondary); }
   
   .header-actions { display: flex; align-items: center; gap: 12px; }
+  .token-input {
+    width: 190px; padding: 7px 10px; background: var(--bg-card);
+    border: 1px solid var(--border-subtle); border-radius: 6px;
+    color: var(--text-primary); font: inherit; font-size: 0.75rem;
+  }
   .status-pill {
     display: inline-flex; align-items: center; gap: 6px;
     font-size: 0.75rem; font-weight: 600; padding: 4px 10px;
@@ -392,9 +397,11 @@
       </div>
     </div>
     <div class="header-actions">
+      <input id="api-token" class="token-input" type="password" autocomplete="off" placeholder="Local API bearer token" aria-label="Local API bearer token">
+      <button class="btn-action" id="auth-button" onclick="toggleApiConnection()">Connect</button>
       <div class="status-pill" id="conn-status">
         <span class="status-dot"></span>
-        <span id="conn-text">Agent System Active</span>
+        <span id="conn-text">API disconnected</span>
       </div>
       <div style="font-size:0.75rem; color:var(--text-muted); font-family:'JetBrains Mono', monospace;" id="session-badge">Session: Initializing...</div>
     </div>
@@ -633,10 +640,10 @@
 <script>
 const API_BASE = window.location.origin.startsWith('http') ? window.location.origin : "http://127.0.0.1:8000";
 let sessionId = null;
+let apiToken = null;
 let datasetId = null;
 let datasetPath = null;
 let currentJobId = null;
-let eventSource = null;
 let lastGeneratedData = [];
 let sourcePreviewData = [];
 
@@ -667,8 +674,7 @@ const DEMO_RECORDS = [
 // Initialize on page load
 window.addEventListener('DOMContentLoaded', async () => {
   setupDragAndDrop();
-  await initSession();
-  addAgentMessage("👋 Welcome! I am your Agentic Synthetic Data Engineer. You can upload a file, paste records, or click the **Load 20 Customer Records** demo button. Then simply prompt me to generate synthetic data with your exact rules.");
+  addAgentMessage("👋 Welcome! Enter your configured local API bearer token and connect. The token stays in this page's memory only. Once connected, upload or paste data and describe your generation rules.");
 });
 
 function showToast(msg) {
@@ -678,21 +684,84 @@ function showToast(msg) {
   setTimeout(() => el.classList.add('hidden'), 3500);
 }
 
-// Auto Session Initialization
-async function initSession() {
+function setStatusMessage(element, message, loading = false, error = false) {
+  element.replaceChildren();
+  element.style.color = error ? 'var(--danger)' : '';
+  if (loading) {
+    const spinner = document.createElement('span');
+    spinner.className = 'spinner';
+    element.appendChild(spinner);
+    element.appendChild(document.createTextNode(' '));
+  }
+  element.appendChild(document.createTextNode(message));
+}
+
+async function apiFetch(url, options = {}) {
+  if (!apiToken) throw new Error('Connect with the local API bearer token first.');
+  const headers = new Headers(options.headers || {});
+  headers.set('Authorization', `Bearer ${apiToken}`);
+  return fetch(url, {...options, headers});
+}
+
+async function responseError(res, fallback) {
+  const data = await res.json().catch(() => ({}));
+  return new Error(data.detail || `${fallback} (HTTP ${res.status})`);
+}
+
+async function toggleApiConnection() {
+  if (apiToken) {
+    apiToken = null;
+    sessionId = null;
+    datasetId = null;
+    currentJobId = null;
+    document.getElementById('api-token').value = '';
+    document.getElementById('auth-button').textContent = 'Connect';
+    document.getElementById('conn-text').textContent = 'API disconnected';
+    document.getElementById('session-badge').textContent = 'Session: Disconnected';
+    showToast('Disconnected from the local API');
+    return;
+  }
+
+  const field = document.getElementById('api-token');
+  apiToken = field.value;
+  if (!apiToken) {
+    showToast('Enter the local API bearer token');
+    return;
+  }
   try {
-    const res = await fetch(`${API_BASE}/sessions`, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({user_id: 'engineer_user', title: 'Synthetic Data Workspace'})
-    });
-    if (!res.ok) throw new Error('Session creation failed');
-    const data = await res.json();
-    sessionId = data.id;
-    document.getElementById('session-badge').textContent = `Session: ${sessionId.slice(0, 8)}...`;
+    await initSession();
+    field.value = '';
+    document.getElementById('auth-button').textContent = 'Disconnect';
+    document.getElementById('conn-text').textContent = 'API connected';
+    showToast('Connected to the local API');
   } catch (err) {
-    sessionId = 'sess_' + Math.random().toString(36).substring(2, 10);
-    document.getElementById('session-badge').textContent = `Session: Local (${sessionId})`;
+    apiToken = null;
+    sessionId = null;
+    document.getElementById('conn-text').textContent = 'API disconnected';
+    showToast(err.message);
+  }
+}
+
+async function initSession() {
+  const res = await apiFetch(`${API_BASE}/sessions`, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({title: 'Synthetic Data Workspace'})
+  });
+  if (!res.ok) throw await responseError(res, 'Session creation failed');
+  const data = await res.json();
+  sessionId = data.id;
+  document.getElementById('session-badge').textContent = `Session: ${sessionId.slice(0, 8)}...`;
+}
+
+async function ensureSession() {
+  if (sessionId) return true;
+  try {
+    await initSession();
+    return true;
+  } catch (err) {
+    showToast(err.message);
+    return false;
   }
 }
 
@@ -728,16 +797,16 @@ function setupDragAndDrop() {
 // Upload file with query param AND form data fallback
 async function uploadFile(file) {
   const statusBox = document.getElementById('upload-status-box');
-  statusBox.innerHTML = `<span class="spinner"></span> Ingesting ${file.name}...`;
+  setStatusMessage(statusBox, `Ingesting ${file.name}...`, true);
 
-  if (!sessionId) await initSession();
+  if (!await ensureSession()) return;
 
   const formData = new FormData();
   formData.append('session_id', sessionId);
   formData.append('file', file);
 
   try {
-    const res = await fetch(`${API_BASE}/datasets/upload?session_id=${encodeURIComponent(sessionId)}`, {
+    const res = await apiFetch(`${API_BASE}/datasets/upload?session_id=${encodeURIComponent(sessionId)}`, {
       method: 'POST',
       body: formData
     });
@@ -753,7 +822,7 @@ async function uploadFile(file) {
     addSystemMessage(`Dataset loaded: ${data.name} (${data.rows} rows, ${data.columns} columns)`);
     showToast(`Dataset ${data.name} loaded successfully`);
   } catch (err) {
-    statusBox.innerHTML = `<span style="color:var(--danger)">Upload Error: ${err.message}</span>`;
+    setStatusMessage(statusBox, `Upload Error: ${err.message}`, false, true);
     showToast(`Error: ${err.message}`);
   }
 }
@@ -762,13 +831,13 @@ async function uploadFile(file) {
 async function ingestPastedData() {
   const text = document.getElementById('raw-input').value.trim();
   if (!text) { showToast('Please paste data first'); return; }
-  if (!sessionId) await initSession();
+  if (!await ensureSession()) return;
 
   const statusBox = document.getElementById('upload-status-box');
-  statusBox.innerHTML = `<span class="spinner"></span> Parsing pasted dataset...`;
+  setStatusMessage(statusBox, 'Parsing pasted dataset...', true);
 
   try {
-    const res = await fetch(`${API_BASE}/datasets/paste`, {
+    const res = await apiFetch(`${API_BASE}/datasets/paste`, {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({session_id: sessionId, content: text, name: 'customer_data.json'})
@@ -785,7 +854,7 @@ async function ingestPastedData() {
     addSystemMessage(`Pasted dataset ingested: ${data.rows} rows, ${data.columns} columns`);
     showToast('Pasted dataset parsed & loaded!');
   } catch (err) {
-    statusBox.innerHTML = `<span style="color:var(--danger)">Error: ${err.message}</span>`;
+    setStatusMessage(statusBox, `Error: ${err.message}`, false, true);
   }
 }
 
@@ -819,13 +888,25 @@ function renderSourcePreview(rows) {
   }
   const cols = Object.keys(rows[0]);
   const thead = document.createElement('thead');
-  thead.innerHTML = `<tr>${cols.map(c => `<th style="padding:6px 10px;">${c}</th>`).join('')}</tr>`;
+  const headerRow = document.createElement('tr');
+  cols.forEach(col => {
+    const th = document.createElement('th');
+    th.style.padding = '6px 10px';
+    th.textContent = col;
+    headerRow.appendChild(th);
+  });
+  thead.appendChild(headerRow);
   table.appendChild(thead);
 
   const tbody = document.createElement('tbody');
   rows.slice(0, 5).forEach(row => {
     const tr = document.createElement('tr');
-    tr.innerHTML = cols.map(c => `<td style="padding:6px 10px;">${row[c] !== null ? row[c] : ''}</td>`).join('');
+    cols.forEach(col => {
+      const td = document.createElement('td');
+      td.style.padding = '6px 10px';
+      td.textContent = row[col] === null || row[col] === undefined ? '' : String(row[col]);
+      tr.appendChild(td);
+    });
     tbody.appendChild(tr);
   });
   table.appendChild(tbody);
@@ -931,7 +1012,7 @@ async function sendMessage() {
   const text = input.value.trim();
   if (!text) return;
 
-  if (!sessionId) await initSession();
+  if (!await ensureSession()) return;
 
   addUserMessage(text);
   input.value = '';
@@ -943,7 +1024,7 @@ async function sendMessage() {
   updatePipelineStep('analyst');
 
   try {
-    const res = await fetch(`${API_BASE}/generation/start`, {
+    const res = await apiFetch(`${API_BASE}/generation/start`, {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({
@@ -980,8 +1061,8 @@ async function sendMessage() {
 // Fetch Final Job Details & Report
 async function fetchJobDetails(jobId) {
   try {
-    const res = await fetch(`${API_BASE}/generation/status/${jobId}`);
-    if (!res.ok) return;
+    const res = await apiFetch(`${API_BASE}/generation/status/${jobId}`);
+    if (!res.ok) throw await responseError(res, 'Could not load job status');
     const data = await res.json();
     const finalReport = data.state ? data.state.final_report : null;
     if (finalReport) {
@@ -1002,52 +1083,45 @@ async function fetchJobDetails(jobId) {
 
 async function fetchSyntheticPreview(jobId) {
   try {
-    const res = await fetch(`${API_BASE}/generation/${jobId}/preview`);
+    const res = await apiFetch(`${API_BASE}/generation/${jobId}/preview`);
     if (res.ok) {
       const data = await res.json();
       lastGeneratedData = data.data || [];
       renderSyntheticTable(lastGeneratedData, data.columns);
+    } else {
+      throw await responseError(res, 'Could not load generated preview');
     }
   } catch (e) {
-    console.warn('Could not fetch preview endpoint:', e);
+    addSystemMessage(e.message);
   }
 }
 
-// SSE Event Stream Listener
-function openStream(jobId) {
-  if (eventSource) eventSource.close();
-  eventSource = new EventSource(`${API_BASE}/generation/stream/${jobId}`);
-
-  eventSource.onmessage = (e) => {
+async function openStream(jobId) {
+  while (currentJobId === jobId) {
     try {
-      const data = JSON.parse(e.data);
+      const res = await apiFetch(`${API_BASE}/generation/status/${jobId}`);
+      if (!res.ok) throw await responseError(res, 'Could not poll generation status');
+      const data = await res.json();
       document.getElementById('stream-indicator').textContent = `Node: ${data.current_node || data.status}`;
-
-      if (data.current_node) {
-        updatePipelineStep(data.current_node);
-      }
-
+      if (data.current_node) updatePipelineStep(data.current_node);
       if (data.interrupting) {
         showInterrupt(data.interrupt_reason);
+        return;
       }
-
-      if (data.final_report) {
-        renderFinalResults(data.final_report);
-      }
-
       if (data.status === 'completed' || data.status === 'failed') {
-        eventSource.close();
-        fetchJobDetails(jobId);
+        if (data.status === 'failed') addAgentMessage(`❌ Generation failed: ${data.error || 'Unknown error'}`);
+        await fetchJobDetails(jobId);
+        return;
       }
+      await new Promise(resolve => setTimeout(resolve, 1000));
     } catch (err) {
-      console.error(err);
+      addAgentMessage(`❌ ${err.message}`);
+      document.getElementById('stream-indicator').textContent = 'Error';
+      document.getElementById('send-btn').disabled = false;
+      document.getElementById('send-btn').innerHTML = '<span>Send</span> <span>➤</span>';
+      return;
     }
-  };
-
-  eventSource.onerror = () => {
-    if (eventSource) eventSource.close();
-    fetchJobDetails(jobId);
-  };
+  }
 }
 
 function showInterrupt(reason) {
@@ -1070,14 +1144,16 @@ async function submitInterrupt(approved) {
   const val = document.getElementById('interrupt-input').value.trim();
 
   try {
-    await fetch(`${API_BASE}/generation/approve`, {
+    const res = await apiFetch(`${API_BASE}/generation/approve`, {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({job_id: currentJobId, approved: approved})
     });
+    if (!res.ok) throw await responseError(res, 'Could not submit approval');
     addSystemMessage(approved ? 'Plan approved by user. Executing generation.' : 'Plan rejected. Replanning.');
+    if (approved) openStream(currentJobId);
   } catch (e) {
-    console.error(e);
+    addSystemMessage(e.message);
   }
 }
 
@@ -1105,7 +1181,7 @@ function renderFinalResults(report) {
   
   const rowCount = gen.row_counts ? Object.values(gen.row_counts)[0] || (gen.preview_rows ? gen.preview_rows.length : 25) : 25;
   document.getElementById('kpi-rows').textContent = `${rowCount} rows`;
-  document.getElementById('kpi-privacy').textContent = evalResult.foreign_keys_valid ? 'Passed' : 'Protected';
+  document.getElementById('kpi-privacy').textContent = evalResult.privacy_pass ? 'Passed' : 'Blocked';
 
   // Table Preview
   if (gen.preview_rows && gen.preview_rows.length > 0) {
@@ -1123,18 +1199,26 @@ function renderFinalResults(report) {
   ];
 
   properties.forEach(p => {
-    const pct = Math.round((p.Score || 0.9) * 100);
+    const rawScore = Number(p.Score);
+    const pct = Number.isFinite(rawScore)
+      ? Math.min(100, Math.max(0, Math.round(rawScore * 100)))
+      : 0;
     const item = document.createElement('div');
     item.style.cssText = 'display:flex; align-items:center; justify-content:space-between; font-size:0.8rem; background:rgba(0,0,0,0.2); padding:8px 12px; border-radius:6px;';
-    item.innerHTML = `
-      <span>${p.Property || 'Metric'}</span>
-      <div style="display:flex; align-items:center; gap:8px;">
-        <div style="width:100px; height:6px; background:#334155; border-radius:4px; overflow:hidden;">
-          <div style="width:${pct}%; height:100%; background:#10b981;"></div>
-        </div>
-        <span style="font-weight:700; color:#34d399; font-family:monospace;">${pct}%</span>
-      </div>
-    `;
+    const label = document.createElement('span');
+    label.textContent = p.Property || 'Metric';
+    const metric = document.createElement('div');
+    metric.style.cssText = 'display:flex; align-items:center; gap:8px;';
+    const track = document.createElement('div');
+    track.style.cssText = 'width:100px; height:6px; background:#334155; border-radius:4px; overflow:hidden;';
+    const fill = document.createElement('div');
+    fill.style.cssText = `width:${pct}%; height:100%; background:#10b981;`;
+    track.appendChild(fill);
+    const score = document.createElement('span');
+    score.style.cssText = 'font-weight:700; color:#34d399; font-family:monospace;';
+    score.textContent = `${pct}%`;
+    metric.append(track, score);
+    item.append(label, metric);
     propsList.appendChild(item);
   });
 
@@ -1157,13 +1241,23 @@ function renderSyntheticTable(rows, columns) {
   const cols = columns && columns.length > 0 ? columns : Object.keys(rows[0]);
 
   const thead = document.createElement('thead');
-  thead.innerHTML = `<tr>${cols.map(c => `<th>${c}</th>`).join('')}</tr>`;
+  const headerRow = document.createElement('tr');
+  cols.forEach(col => {
+    const th = document.createElement('th');
+    th.textContent = col;
+    headerRow.appendChild(th);
+  });
+  thead.appendChild(headerRow);
   table.appendChild(thead);
 
   const tbody = document.createElement('tbody');
   rows.forEach(r => {
     const tr = document.createElement('tr');
-    tr.innerHTML = cols.map(c => `<td>${r[c] !== undefined && r[c] !== null ? r[c] : ''}</td>`).join('');
+    cols.forEach(col => {
+      const td = document.createElement('td');
+      td.textContent = r[col] === undefined || r[col] === null ? '' : String(r[col]);
+      tr.appendChild(td);
+    });
     tbody.appendChild(tr);
   });
   table.appendChild(tbody);
@@ -1181,9 +1275,21 @@ function switchResultTab(tab) {
 }
 
 // Download & Clipboard Actions
-function downloadData(format) {
+async function downloadData(format) {
   if (!currentJobId) { showToast('No generated data available yet'); return; }
-  window.open(`${API_BASE}/generation/${currentJobId}/download?format=${format}`, '_blank');
+  try {
+    const res = await apiFetch(`${API_BASE}/generation/${currentJobId}/download?format=${encodeURIComponent(format)}`);
+    if (!res.ok) throw await responseError(res, 'Download failed');
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `synthetic_records_${currentJobId.slice(0, 8)}.${format}`;
+    link.click();
+    URL.revokeObjectURL(url);
+  } catch (err) {
+    showToast(err.message);
+  }
 }
 
 function copyDataToClipboard() {

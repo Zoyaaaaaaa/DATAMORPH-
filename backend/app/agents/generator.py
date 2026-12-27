@@ -30,15 +30,23 @@ class GenerationAgent(BaseAgent):
         plan = state.plan or GenerationPlan()
         requirement = state.requirement
 
-        target_rows = 25
-        if requirement and requirement.target_rows:
-            target_rows = requirement.target_rows
+        target_rows = (
+            requirement.target_rows
+            if requirement and requirement.target_rows is not None
+            else 25
+        )
 
         generation_id = str(uuid.uuid4())
-        output_dir = settings.SYNTHETIC_DATA_DIR / (state.thread_id or generation_id)
-        output_dir.mkdir(parents=True, exist_ok=True)
 
         try:
+            if not 1 <= target_rows <= settings.MAX_GENERATION_ROWS:
+                raise ValueError(
+                    f"Generation target must be between 1 and "
+                    f"{settings.MAX_GENERATION_ROWS:,} rows."
+                )
+
+            output_dir = settings.SYNTHETIC_DATA_DIR / (state.thread_id or generation_id)
+            output_dir.mkdir(parents=True, exist_ok=True)
             if state.dataset_path and Path(state.dataset_path).exists():
                 self.record_log(state, f"Synthesizing {target_rows} rows from dataset: {state.dataset_path}")
                 gen_result = await asyncio.to_thread(
@@ -113,7 +121,6 @@ class GenerationAgent(BaseAgent):
                         "cross_column_rules": cross_rules,
                         "paired_constraints": paired_constraints,
                         "semantic_hints": semantic_hints,
-                        "user_request": state.user_request,
                     }
                     with open(out_spec, "w", encoding="utf-8") as f:
                         json.dump(spec_metadata, f, indent=2, default=str)

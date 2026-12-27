@@ -176,6 +176,7 @@ class GraphState(BaseModel):
     dataset_path: Optional[str] = None
     dataset_id: Optional[str] = None
     file_format: str = "csv"
+    requested_target_rows: Optional[int] = None
 
     # Data Analyst output
     dataset_profile: Optional[DatasetProfile] = None

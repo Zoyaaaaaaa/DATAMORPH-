@@ -1,0 +1,37 @@
+services:
+  - type: web
+    name: synthetic-data-intelligence-demo
+    runtime: docker
+    plan: free
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - key: SECRET_KEY
+        sync: false
+        generateValue: true
+      - key: API_ACCESS_TOKEN
+        sync: false
+        generateValue: true
+      - key: API_OWNER_ID
+        value: demo
+      - key: DEBUG
+        value: "false"
+      - key: LANGCHAIN_TRACING_V2
+        value: "false"
+      - key: ENABLE_MCP
+        value: "false"
+      - key: MAX_GENERATION_ROWS
+        value: "10000"
+      - key: MAX_UPLOAD_BYTES
+        value: "5242880"
+      - key: MAX_INPUT_ROWS
+        value: "50000"
+      - key: MAX_INPUT_COLUMNS
+        value: "100"
+      - key: MAX_PROMPT_BYTES
+        value: "16384"
+      - key: ALLOWED_ORIGINS
+        value: '["*"]'
+      - key: GEMINI_API_KEY
+        sync: false

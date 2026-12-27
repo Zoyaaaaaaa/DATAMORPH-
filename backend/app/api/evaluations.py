@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends
 
-router = APIRouter(prefix="/evaluations", tags=["evaluations"])
+from app.security import require_api_token
+
+router = APIRouter(
+    prefix="/evaluations",
+    tags=["evaluations"],
+    dependencies=[Depends(require_api_token)],
+)
 
 
 @router.get("/{dataset_id}")

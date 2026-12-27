@@ -63,8 +63,14 @@ LangGraph StateGraph (cached in app.state.graph)
 
 ### 4. Privacy Evaluation & Final Report (`app/graph/nodes.py`, `app/agents/reporter.py`)
 
-- `node_privacy_evaluation` populates `state.evaluation.privacy_evaluation` (`privacy_pass`, `pii_detected`, `pii_count`, `risk_level`, `synthetic_only_no_real_pii`, `exact_row_overlap_pct`, `method`).
+- `node_privacy_evaluation` populates `state.evaluation.privacy_evaluation` with detected PII-like columns, source-identifier overlap, exact-row overlap, source-dataset presence, risk, and warnings.
+- Exact source-row overlap or values reused from source columns heuristically detected as identifiers marks evaluation `fail`, removes generated artifacts under the configured output root, and prevents preview/download. Generated PII-like fields without source overlap remain allowed with an explicit warning; this heuristic is not an anonymity guarantee.
 - `ReporterAgent` publishes top-level `decision`, `quality_score`, `privacy_evaluation`, `nodes_executed`, and `execution_logs` in `final_report`, alongside nested `generation` and `evaluation` breakdowns.
+
+### Local API security boundary
+
+- Session, dataset, generation, evaluation, and validation routes require `API_ACCESS_TOKEN` as a bearer token. It maps to one configured `API_OWNER_ID`; this is a single-owner local prototype, not multi-tenant identity.
+- Local session, dataset, job, and checkpoint state remains in process memory. Use only on a trusted local environment; persistence, multi-worker sharing, and production-grade isolation are not provided by these fallbacks.
 
 ### 5. LLM Layer (`app/agents/base.py`, `app/config.py`)
 

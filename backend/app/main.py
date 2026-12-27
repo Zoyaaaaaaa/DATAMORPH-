@@ -46,10 +46,10 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=settings.ALLOWED_ORIGINS,
+    allow_credentials=False,
     allow_methods=["*"],
-    allow_headers=["*"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 app.include_router(sessions.router)
@@ -65,7 +65,11 @@ async def health():
 
 
 # Serve frontend if built
+# In Docker: frontend is at /app/frontend, locally at project root
 frontend_dir = Path(__file__).resolve().parents[2] / "frontend"
+if not frontend_dir.exists():
+    # Fallback for Docker build where frontend is at /app/frontend
+    frontend_dir = Path("/app/frontend")
 if frontend_dir.exists():
     app.mount("/ui", StaticFiles(directory=str(frontend_dir), html=True), name="ui")
 

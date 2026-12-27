@@ -5,6 +5,12 @@ Nodes receive and return GraphState objects (StateGraph is typed with GraphState
 
 import re
 import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from app.config import settings
 from app.graph.state import GraphState, CapabilityCheck
 from app.agents.analyst import analyst_agent
 from app.agents.requirements import requirement_agent
@@ -230,13 +236,13 @@ async def node_refinement(state: GraphState) -> GraphState:
 
 
 async def node_privacy_evaluation(state: GraphState) -> GraphState:
-    """Run deterministic PII scan and source-memorization overlap check."""
-    from pathlib import Path
-    import pandas as pd
+    """Block source-record or detected-identifier overlap; report synthetic PII-like fields."""
     from app.tools.profiling import local_detect_sensitive_columns, _read_dataset
 
     start = time.time()
     pii_detected: list[str] = []
+    source_identifier_overlap_columns: list[str] = []
+    exact_row_overlap_count = 0
     exact_row_overlap_pct = 0.0
     risk_level = "low"
     privacy_pass = True
@@ -262,39 +268,97 @@ async def node_privacy_evaluation(state: GraphState) -> GraphState:
 
         # Check exact memorization overlap if source dataset exists
         if state.dataset_path and Path(state.dataset_path).exists():
-            try:
-                real_df = _read_dataset(state.dataset_path)
-                common_cols = [c for c in real_df.columns if c in synth_df.columns]
-                if common_cols and len(synth_df) > 0:
-                    real_tuples = set(map(tuple, real_df[common_cols].astype(str).values))
-                    synth_tuples = [tuple(r) for r in synth_df[common_cols].astype(str).values]
-                    matches = sum(1 for t in synth_tuples if t in real_tuples)
-                    exact_row_overlap_pct = round(matches / len(synth_tuples) * 100.0, 2)
-                    if exact_row_overlap_pct >= 20.0:
-                        risk_level = "high"
-                        privacy_pass = False
-                    elif exact_row_overlap_pct > 0.0:
-                        risk_level = "medium"
-            except Exception:
-                pass
+            real_df = _read_dataset(state.dataset_path)
+            common_cols = [c for c in real_df.columns if c in synth_df.columns]
+            sensitive_source = set(
+                local_detect_sensitive_columns(state.dataset_path).get("sensitive_columns") or []
+            )
+            for col in common_cols:
+                if col not in sensitive_source:
+                    continue
+                source_values = set(
+                    real_df[col].dropna().astype(str).str.strip().str.casefold()
+                )
+                generated_values = set(
+                    synth_df[col].dropna().astype(str).str.strip().str.casefold()
+                )
+                if source_values.intersection(generated_values):
+                    source_identifier_overlap_columns.append(col)
+
+            if common_cols and len(synth_df) > 0:
+                real_hashes = pd.util.hash_pandas_object(
+                    real_df[common_cols].fillna("").astype(str),
+                    index=False,
+                ).to_numpy(dtype=np.uint64)
+                synthetic_hashes = pd.util.hash_pandas_object(
+                    synth_df[common_cols].fillna("").astype(str),
+                    index=False,
+                ).to_numpy(dtype=np.uint64)
+                exact_row_overlap_count = int(
+                    np.isin(synthetic_hashes, np.unique(real_hashes)).sum()
+                )
+                exact_row_overlap_pct = round(
+                    exact_row_overlap_count / len(synth_df) * 100.0,
+                    2,
+                )
+
+            if source_identifier_overlap_columns or exact_row_overlap_count:
+                risk_level = "high"
+                privacy_pass = False
+            elif pii_detected:
+                risk_level = "medium"
 
     privacy_report = {
         "privacy_pass": privacy_pass,
         "pii_detected": pii_detected,
         "pii_count": len(pii_detected),
+        "source_identifier_overlap_columns": source_identifier_overlap_columns,
         "risk_level": risk_level,
+        "source_dataset_provided": bool(state.dataset_path),
         "synthetic_only_no_real_pii": not bool(state.dataset_path),
         "exact_row_overlap_pct": exact_row_overlap_pct,
-        "method": "deterministic_pii_and_memorization_audit",
+        "exact_row_overlap_count": exact_row_overlap_count,
+        "method": "heuristic_pii_scan_and_source_overlap_block",
+        "warnings": (
+            ["PII-like fields were detected; this scan does not prove that data is anonymous."]
+            if pii_detected and privacy_pass
+            else []
+        ),
     }
 
     if state.evaluation:
         state.evaluation.privacy_pass = privacy_pass
         state.evaluation.privacy_evaluation = privacy_report
+        if not privacy_pass:
+            message = (
+                "Privacy policy blocked output because generated records overlap "
+                "source identifiers or exact source rows."
+            )
+            state.evaluation.quality_acceptable = False
+            state.evaluation.decision = "fail"
+            if message not in state.evaluation.critical_failures:
+                state.evaluation.critical_failures.append(message)
+
+            if state.generation:
+                output_dir = Path(state.generation.output_path or "").resolve()
+                storage_root = settings.SYNTHETIC_DATA_DIR.resolve()
+                if storage_root in output_dir.parents:
+                    for filename in ("synthetic.csv", "synthetic.json", "generation_spec.json"):
+                        candidate = output_dir / filename
+                        try:
+                            candidate.unlink()
+                        except FileNotFoundError:
+                            pass
+                state.generation.status = "failed"
+                state.generation.output_path = None
+                state.generation.error = message
+            state.generation_error = message
 
     state.execution_logs.append(
-        f"[Privacy Evaluation] pii_detected={pii_detected}, risk_level={risk_level}, "
-        f"exact_row_overlap_pct={exact_row_overlap_pct}%, privacy_pass={privacy_pass}"
+        f"[Privacy Evaluation] pii_detected={pii_detected}, "
+        f"source_identifier_overlap_columns={source_identifier_overlap_columns}, "
+        f"exact_row_overlap_count={exact_row_overlap_count}, risk_level={risk_level}, "
+        f"privacy_pass={privacy_pass}"
     )
     state.next_agent = "report"
     latency_ms = (time.time() - start) * 1000

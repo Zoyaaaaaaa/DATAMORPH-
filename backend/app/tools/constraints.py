@@ -26,16 +26,16 @@ def extract_target_rows(text: str) -> Optional[int]:
         return None
 
     patterns = [
-        r"\b(?:generate|produce|synthesize|create|make|output|return)\s+(?:exactly\s+|about\s+|around\s+|approx(?:imately)?\s+)?(\d+)\b",
-        r"\b(?:exactly)\s+(\d+)\s+(?:synthetic\s+)?(?:[a-zA-Z_-]+\s+){0,3}(?:records?|rows?|samples?|entries|items)\b",
-        r"\b(\d+)\s+(?:synthetic\s+)?(?:[a-zA-Z_-]+\s+){0,3}(?:records?|rows?|samples?|entries|items)\b",
-        r"(?:number\s+of\s+records|record\s+count|target\s+rows)\s*[:=]\s*(\d+)\b",
+        r"\b(?:generate|produce|synthesize|create|make|output|return)\s+(?:exactly\s+|about\s+|around\s+|approx(?:imately)?\s+)?((?:\d{1,3}(?:,\d{3})+|\d+))\b",
+        r"\b(?:exactly)\s+((?:\d{1,3}(?:,\d{3})+|\d+))\s+(?:synthetic\s+)?(?:[a-zA-Z_-]+\s+){0,3}(?:records?|rows?|samples?|entries|items)\b",
+        r"\b((?:\d{1,3}(?:,\d{3})+|\d+))\s+(?:synthetic\s+)?(?:[a-zA-Z_-]+\s+){0,3}(?:records?|rows?|samples?|entries|items)\b",
+        r"(?:number\s+of\s+records|record\s+count|target\s+rows)\s*[:=]\s*((?:\d{1,3}(?:,\d{3})+|\d+))\b",
     ]
     for pat in patterns:
         m = re.search(pat, text, re.IGNORECASE)
         if m:
-            val = int(m.group(1))
-            if 1 <= val <= 1_000_000:
+            val = int(m.group(1).replace(",", ""))
+            if val >= 0:
                 return val
     return None
 
@@ -130,6 +130,36 @@ def _is_int_token(s: str) -> bool:
     return "." not in s.strip()
 
 
+class AmbiguousConstraintError(ValueError):
+    """Raised when a constraint cannot be associated safely with one field."""
+
+
+def _column_mentions(line: str, columns: List[str]) -> list[tuple[int, int, str]]:
+    mentions: list[tuple[int, int, str]] = []
+    for col in columns:
+        aliases = {col.lower(), col.lower().replace("_", " ")}
+        found = []
+        for alias in aliases:
+            match = re.search(
+                rf"(?<!\w){re.escape(alias)}(?!\w)",
+                line,
+                re.IGNORECASE,
+            )
+            if match:
+                found.append(match)
+        if found:
+            match = min(found, key=lambda item: item.start())
+            mentions.append((match.start(), match.end(), col))
+
+    mentions.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+    non_overlapping: list[tuple[int, int, str]] = []
+    for mention in mentions:
+        if non_overlapping and mention[0] < non_overlapping[-1][1]:
+            continue
+        non_overlapping.append(mention)
+    return non_overlapping
+
+
 def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[str, Any]]:
     """Parse per-field business rules and global constraints from prompt text.
 
@@ -163,26 +193,49 @@ def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[s
             continue
         line_lower = line.lower()
 
-        # If bullet starts with "- col_name: ...", bind constraints specifically to that column
+        # If bullet starts with "- col_name: ...", bind constraints specifically to that column.
         m_bullet_col = re.match(
             r"^(?:[-*•]+|\d+[.)])\s*`?([a-zA-Z][a-zA-Z0-9_ ]{1,35}?)`?\s*[:\-–]",
             line,
         )
-        matched_cols: List[str] = []
+        mentions = _column_mentions(line_lower, known_cols)
+        matched_cols: List[str] = [item[2] for item in mentions]
         if m_bullet_col:
             bullet_clean = _clean_col_name(m_bullet_col.group(1))
-            matched_cols = [c for c in known_cols if c.lower() == bullet_clean]
-
-        if not matched_cols:
-            matched_cols = [c for c in known_cols if re.search(rf"\b{re.escape(c.lower())}\b", line_lower)]
-        if not matched_cols:
-            matched_cols = [
-                c for c in known_cols
-                if re.search(rf"\b{re.escape(c.lower().replace('_', ' '))}\b", line_lower)
-            ]
+            bullet_matches = [c for c in known_cols if c.lower() == bullet_clean]
+            if bullet_matches:
+                matched_cols = bullet_matches
+                mentions = [item for item in mentions if item[2] in matched_cols]
 
         if not matched_cols:
             continue
+
+        field_segments: dict[str, str] = {}
+        for index, (start, _end, col) in enumerate(mentions):
+            stop = mentions[index + 1][0] if index + 1 < len(mentions) else len(line)
+            field_segments[col] = line[start:stop]
+
+        range_pattern = re.compile(
+            r"(?:between|from)\s+[\d,]+(?:\.\d+)?\s+(?:and|to|-)\s+[\d,]+(?:\.\d+)?"
+            r"|\b\d[\d,]*(?:\.\d+)?\s*[-–]\s*\d[\d,]*(?:\.\d+)?\b",
+            re.IGNORECASE,
+        )
+        date_pattern = re.compile(
+            r"(?:between|from)\s+\d{4}-\d{2}-\d{2}\s+(?:and|to|-)\s+\d{4}-\d{2}-\d{2}",
+            re.IGNORECASE,
+        )
+        if len(matched_cols) > 1:
+            has_range = bool(range_pattern.search(line))
+            has_date_range = bool(date_pattern.search(line))
+            if (has_range or has_date_range) and any(
+                not range_pattern.search(field_segments.get(col, ""))
+                and not date_pattern.search(field_segments.get(col, ""))
+                for col in matched_cols
+            ):
+                raise AmbiguousConstraintError(
+                    f"Could not associate every range in '{line}' with a single field. "
+                    "Put each field's constraint on its own line."
+                )
 
         # Skip pure cross-column rule lines when extracting single-column ranges/enums
         if len(matched_cols) >= 2 and re.search(
@@ -193,11 +246,13 @@ def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[s
 
         for col in matched_cols:
             fc = constraints.setdefault(col, {})
+            constraint_line = field_segments.get(col, line) if len(matched_cols) > 1 else line
+            constraint_line_lower = constraint_line.lower()
             col_pat = r"[ _]+".join(re.escape(part) for part in col.lower().split("_"))
 
-            if "unique" in line_lower or "no duplicate" in line_lower:
+            if "unique" in constraint_line_lower or "no duplicate" in constraint_line_lower:
                 fc["unique"] = True
-            if "not null" in line_lower or "no null" in line_lower or "non-null" in line_lower or "required" in line_lower:
+            if "not null" in constraint_line_lower or "no null" in constraint_line_lower or "non-null" in constraint_line_lower or "required" in constraint_line_lower:
                 fc["non_null"] = True
 
             # 1. ID format example e.g. "format EMP001, EMP002" or "format: PAT001, PAT002"
@@ -205,7 +260,7 @@ def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[s
             if "id" in col.lower() or "code" in col.lower() or "format" in line_lower:
                 m_fmt = re.search(
                     r"(?:format|pattern|like|e\.g\.)\s*[:=]?\s*([A-Za-z]{1,15}[-_]?)(\d{2,6})\b",
-                    line,
+                    constraint_line,
                 )
                 if m_fmt:
                     prefix = m_fmt.group(1)
@@ -220,7 +275,7 @@ def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[s
                 else:
                     m_fmt_words = re.search(
                         r"format\s+([A-Za-z]{1,15}[-_]?)\s+followed\s+by\s+(\d{1,2})\s+digits?\b",
-                        line,
+                        constraint_line,
                         re.IGNORECASE,
                     )
                     if m_fmt_words:
@@ -235,11 +290,11 @@ def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[s
             # 2. Allowed categorical values
             m_enum = re.search(
                 r"(?:must\s+be\s+one\s+of|one\s+of|allowed\s+values(?:\s+are)?|valid\s+values(?:\s+are)?)\s*[:=]?\s*([^\n.;]+)",
-                line,
+                constraint_line,
                 re.IGNORECASE,
             )
-            if not m_enum and m_bullet_col and ":" in line:
-                rhs = line.split(":", 1)[1].strip().rstrip(".")
+            if not m_enum and m_bullet_col and ":" in constraint_line:
+                rhs = constraint_line.split(":", 1)[1].strip().rstrip(".")
                 if (
                     "," in rhs
                     and not re.search(r"\b(?:format|between|from|e\.g\.|etc|must|matching)\b|->", rhs, re.IGNORECASE)
@@ -260,7 +315,7 @@ def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[s
             # 2b. Exact N-digit format e.g. "10-digit phone number", "must be exactly 10 digits", "5-digit ZIP code"
             # Skip if we already have an explicit ID format (e.g., "ORD001" format)
             if not fc.get("_explicit_id_format"):
-                m_digits = re.search(r"\b(?:exactly\s+)?(\d+)[-\s]*digits?\b", line_lower)
+                m_digits = re.search(r"\b(?:exactly\s+)?(\d+)[-\s]*digits?\b", constraint_line_lower)
                 if m_digits:
                     n_dig = int(m_digits.group(1))
                     if 1 <= n_dig <= 20:
@@ -268,15 +323,15 @@ def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[s
                         fc["pattern"] = rf"^\d{{{n_dig}}}$"
 
             # 2c. Exact N-letter format e.g. "2-letter state code", "2 uppercase letters"
-            m_alpha = re.search(r"\b(?:exactly\s+)?(\d+)[-\s]*(?:(uppercase|lowercase)\s+)?letters?\b", line_lower)
+            m_alpha = re.search(r"\b(?:exactly\s+)?(\d+)[-\s]*(?:(uppercase|lowercase)\s+)?letters?\b", constraint_line_lower)
             if m_alpha and not fc.get("allowed_values"):
                 n_alpha = int(m_alpha.group(1))
                 if 1 <= n_alpha <= 20:
                     case_hint = m_alpha.group(2)
                     if not case_hint:
-                        if "uppercase" in line_lower:
+                        if "uppercase" in constraint_line_lower:
                             case_hint = "upper"
-                        elif "lowercase" in line_lower:
+                        elif "lowercase" in constraint_line_lower:
                             case_hint = "lower"
                     fc["alpha_length"] = n_alpha
                     if case_hint == "upper":
@@ -290,8 +345,8 @@ def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[s
 
             # 2d. Email format hint e.g. "Valid email format" / "contain @ and . characters"
             if (
-                ("email" in col.lower() and ("valid email" in line_lower or "email format" in line_lower or "@" in line_lower))
-                or ("contain @" in line_lower and "." in line_lower)
+                ("email" in col.lower() and ("valid email" in constraint_line_lower or "email format" in constraint_line_lower or "@" in constraint_line_lower))
+                or ("contain @" in constraint_line_lower and "." in constraint_line_lower)
             ):
                 fc["format_type"] = "email"
                 fc["pattern"] = r"^[^@\s]+@[^@\s]+\.[^@\s]+$"
@@ -299,17 +354,17 @@ def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[s
             # 3. Date range e.g. "between 2026-09-01 and 2026-12-31"
             m_date = re.search(
                 r"(?:between|from)\s+(\d{4}-\d{2}-\d{2})\s+(?:and|to|-)\s+(\d{4}-\d{2}-\d{2})",
-                line,
+                constraint_line,
                 re.IGNORECASE,
             )
             if m_date:
-                if re.search(rf"\b{col_pat}\b", line_lower):
+                if re.search(rf"\b{col_pat}\b", constraint_line_lower):
                     fc["date_min"] = m_date.group(1)
                     fc["date_max"] = m_date.group(2)
                 continue
 
             # 4. Numeric range e.g. "between 1 and 6" or "between 2000 and 100000"
-            line_no_dates = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", "", line)
+            line_no_dates = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", "", constraint_line)
             m_num = re.search(
                 r"(?:between|from)\s+([\d,]+(?:\.\d+)?)\s+(?:and|to|-)\s+([\d,]+(?:\.\d+)?)",
                 line_no_dates,
@@ -321,7 +376,7 @@ def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[s
                     line_no_dates,
                 )
             if m_num:
-                if re.search(rf"\b{col_pat}\b", line_lower):
+                if re.search(rf"\b{col_pat}\b", constraint_line_lower):
                     lo_s, hi_s = m_num.group(1), m_num.group(2)
                     lo, hi = _parse_num(lo_s), _parse_num(hi_s)
                     is_int = _is_int_token(lo_s) and _is_int_token(hi_s)

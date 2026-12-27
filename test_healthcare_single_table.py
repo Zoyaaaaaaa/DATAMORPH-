@@ -25,6 +25,11 @@ def test_healthcare_single_table():
 
     session_id = f"healthcare-test-{int(time.time() * 1000) % 100000}"
 
+    # Create session first (required for authentication)
+    r_session = requests.post(f"{API_BASE}/sessions", json={"title": "Healthcare Test"})
+    if r_session.status_code == 200:
+        session_id = r_session.json()["id"]
+
     # Single-table scenario with complex constraints
     prompt = """Generate 25 synthetic patient records for a healthcare analytics platform.
 

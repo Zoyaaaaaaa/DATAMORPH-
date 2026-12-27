@@ -64,6 +64,11 @@ def test_ecommerce_edge_cases():
 
     session_id = f"ecommerce-edge-{int(time.time() * 1000) % 100000}"
 
+    # Create session first (required for authentication)
+    r_session = requests.post(f"{API_BASE}/sessions", json={"title": "E-commerce Edge Test"})
+    if r_session.status_code == 200:
+        session_id = r_session.json()["id"]
+
     # Edge case 1: Simple e-commerce test with realistic constraints
     prompt = """Generate 30 synthetic e-commerce order records for an analytics platform.
 
