@@ -47,6 +47,42 @@ def _clean_col_name(raw: str) -> str:
     return col
 
 
+_INLINE_SECTION_HEADER_RE = re.compile(
+    r"(?<=\S)[ \t]+((?:each\s+(?:record|row|item)\s+(?:must|should)\s+(?:contain|include|have)"
+    r"|business\s+constraints|constraints|conditions|requirements|output(?:\s+format)?)\s*:)",
+    re.IGNORECASE,
+)
+_INLINE_BULLET_MARKER_RE = re.compile(r"(?:^|[ \t])(?:[-•]|\d+[.)])[ \t]+[a-zA-Z]")
+_INLINE_HEADER_COLON_BULLET_RE = re.compile(r":\s*(?:[-•]|\d+[.)])\s+[a-zA-Z]")
+_INLINE_BULLET_SPLIT_RE = re.compile(r"[ \t]+(?=(?:[-•]|\d+[.)])[ \t]+[a-zA-Z])")
+
+
+def _normalize_prompt_lines(text: str) -> List[str]:
+    """Split multi-line text while recovering inline bulleted specs if newlines were stripped."""
+    if not text:
+        return []
+    normalized = _INLINE_SECTION_HEADER_RE.sub(r"\n\1", text)
+    out_lines: List[str] = []
+    for raw_line in normalized.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if (
+            _INLINE_HEADER_COLON_BULLET_RE.search(line)
+            or len(_INLINE_BULLET_MARKER_RE.findall(line)) >= 2
+            or "•" in line
+        ):
+            line = re.sub(r":\s*(?=(?:[-•]|\d+[.)])\s+[a-zA-Z])", ":\n", line)
+            line = _INLINE_BULLET_SPLIT_RE.sub("\n", line)
+            for part in line.splitlines():
+                part_s = part.strip()
+                if part_s:
+                    out_lines.append(part_s)
+        else:
+            out_lines.append(line)
+    return out_lines
+
+
 def extract_explicit_columns(text: str) -> Tuple[List[str], bool]:
     """Extract explicitly requested column names from bulleted, numbered, or inline text.
 
@@ -56,7 +92,7 @@ def extract_explicit_columns(text: str) -> Tuple[List[str], bool]:
     if not text:
         return [], False
 
-    lines = text.splitlines()
+    lines = _normalize_prompt_lines(text)
     header_pat = re.compile(
         r"(?:\b(?:following\s+)?(?:fields|columns|schema|attributes|keys)\b"
         r"|\bmust\s+(?:contain|include|have)\b"
@@ -187,7 +223,7 @@ def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[s
         if global_non_null:
             constraints[col]["non_null"] = True
 
-    for raw_line in text.splitlines():
+    for raw_line in _normalize_prompt_lines(text):
         line = raw_line.strip()
         if not line:
             continue
@@ -407,7 +443,7 @@ def extract_cross_column_rules(text: str, columns: List[str]) -> List[Dict[str, 
         (r"must\s+be\s+(?:on\s+or\s+before|less\s+than\s+or\s+equal\s+to|at\s+most)\b", "<="),
     ]
 
-    for raw_line in text.splitlines():
+    for raw_line in _normalize_prompt_lines(text):
         line = raw_line.strip().lower()
         if not line:
             continue
@@ -469,7 +505,7 @@ def extract_paired_dependencies(text: str, columns: List[str]) -> List[Dict[str,
     deps: Dict[Tuple[str, str], Dict[str, Any]] = {}
     cols_lower = {c.lower(): c for c in columns}
 
-    for raw_line in text.splitlines():
+    for raw_line in _normalize_prompt_lines(text):
         line = raw_line.strip()
         if not line:
             continue

@@ -26,6 +26,7 @@ from app.graph.state import (
 )
 from app.tools.constraints import (
     AmbiguousConstraintError,
+    extract_explicit_columns,
     extract_field_constraints,
     extract_target_rows,
 )
@@ -284,3 +285,66 @@ def test_generator_rejects_explicit_zero_row_target():
     result = asyncio.run(GenerationAgent().run(state))
     assert result.generation.status == "failed"
     assert "between 1 and" in result.generation.error
+
+
+def test_flattened_single_line_bullet_prompt_parses_cleanly():
+    flattened = (
+        "Generate 20 employee records for an HR system. "
+        "Each record must contain: "
+        "- employee_id: Unique identifier (format: EMP001, EMP002, etc.) "
+        "- name: Employee name "
+        "- department: One of Engineering, Sales, Marketing, HR, Finance "
+        "- position: Job title "
+        "- salary: Between 40000 and 150000 "
+        "- hire_date: Between 2020-01-01 and 2024-12-31 "
+        "- email: Valid email address "
+        "- status: One of Active, On Leave, Terminated "
+        "Business constraints: "
+        "- employee_id must be unique "
+        "- salary must be positive "
+        "- email must contain @ symbol "
+        "- department must be one of the allowed values "
+        "- No null values "
+        "- Generate exactly 20 records"
+    )
+    cols, is_strict = extract_explicit_columns(flattened)
+    assert is_strict is True
+    assert cols == [
+        "employee_id",
+        "name",
+        "department",
+        "position",
+        "salary",
+        "hire_date",
+        "email",
+        "status",
+    ]
+    fc = extract_field_constraints(flattened, cols)
+    assert fc["employee_id"]["id_prefix"] == "EMP"
+    assert fc["employee_id"]["id_width"] == 3
+    assert fc["employee_id"]["unique"] is True
+    assert fc["department"]["allowed_values"] == [
+        "Engineering",
+        "Sales",
+        "Marketing",
+        "HR",
+        "Finance",
+    ]
+    assert fc["salary"]["min"] == 40000
+    assert fc["salary"]["max"] == 150000
+    assert fc["hire_date"]["date_min"] == "2020-01-01"
+    assert fc["hire_date"]["date_max"] == "2024-12-31"
+    assert fc["email"]["format_type"] == "email"
+    assert fc["status"]["allowed_values"] == ["Active", "On Leave", "Terminated"]
+
+    state = GraphState(
+        user_request=flattened,
+        dataset_profile=DatasetProfile(
+            dataset_summary={"column_names": cols, "strict_schema": is_strict}
+        ),
+    )
+    req_state = asyncio.run(RequirementAgent().run(state))
+    assert req_state.error is None
+    assert req_state.requirement is not None
+    assert req_state.requirement.target_rows == 20
+    assert req_state.requirement.required_columns == cols

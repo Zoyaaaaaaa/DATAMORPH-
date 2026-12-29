@@ -265,7 +265,7 @@
     padding: 12px 16px;
     background: var(--bg-surface);
     border-top: 1px solid var(--border-subtle);
-    display: flex; gap: 10px;
+    display: flex; gap: 10px; align-items: flex-end;
   }
   .chat-input {
     flex: 1; padding: 10px 14px;
@@ -273,6 +273,12 @@
     border: 1px solid var(--border-subtle);
     border-radius: 8px; color: #fff; font-size: 0.86rem;
     font-family: inherit; outline: none; transition: border-color 0.2s;
+  }
+  textarea.chat-input {
+    resize: vertical;
+    min-height: 46px;
+    max-height: 180px;
+    line-height: 1.45;
   }
   .chat-input:focus { border-color: var(--primary); }
   .chat-input:disabled { opacity: 0.6; cursor: not-allowed; }
@@ -551,7 +557,7 @@
 
           <!-- Chat Input -->
           <div class="chat-controls">
-            <input type="text" id="chat-input" class="chat-input" placeholder="Instruct the agent (e.g. Generate 25 synthetic customer records...)" onkeydown="if(event.key==='Enter') sendMessage()">
+            <textarea id="chat-input" class="chat-input" rows="2" placeholder="Instruct the agent (paste multi-line specs freely — Enter to send, Shift+Enter for newline)..." onkeydown="if(event.key==='Enter' && !event.shiftKey){ event.preventDefault(); sendMessage(); }"></textarea>
             <button id="send-btn" class="send-btn" onclick="sendMessage()">
               <span>Send</span>
               <span>➤</span>
@@ -952,7 +958,7 @@ function addUserMessage(text) {
   row.className = 'msg-row user';
   row.innerHTML = `
     <div class="msg-avatar">ME</div>
-    <div class="msg-bubble">${escapeHtml(text)}</div>
+    <div class="msg-bubble">${escapeHtml(text).replace(/\n/g, '<br>')}</div>
   `;
   stream.appendChild(row);
   stream.scrollTop = stream.scrollHeight;
