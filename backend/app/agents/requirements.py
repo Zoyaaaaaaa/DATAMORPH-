@@ -199,6 +199,9 @@ class RequirementAgent(BaseAgent):
             # Fetch realistic entity sample pools & paired mappings from LLM
             if not state.dataset_path and cols:
                 paired_col_names = {c for dep in (req.paired_constraints or []) for c in dep.get("columns", [])}
+                semantic_parent_pairs = self._infer_semantic_parent_pairs(
+                    cols, req.paired_constraints, req.field_constraints
+                )
                 unconstrained_entity_cols = [
                     c for c in cols
                     if (
@@ -215,14 +218,16 @@ class RequirementAgent(BaseAgent):
                     )
                     and c not in paired_col_names
                 ]
-                if (unconstrained_entity_cols or req.paired_constraints) and self.llm is not None:
-                    hints, resolved_pairs = await self._fetch_semantic_hints(
+                if (unconstrained_entity_cols or req.paired_constraints or semantic_parent_pairs) and self.llm is not None:
+                    hints, resolved_pairs, paired_sem_hints = await self._fetch_semantic_hints(
                         state,
                         unconstrained_entity_cols,
                         req.paired_constraints,
                         req.field_constraints,
+                        semantic_parent_pairs,
                     )
                     req.semantic_hints = hints
+                    req.paired_semantic_hints = paired_sem_hints
                     if resolved_pairs:
                         req.paired_constraints = resolved_pairs
 
@@ -249,13 +254,60 @@ class RequirementAgent(BaseAgent):
 
         return state
 
+    @staticmethod
+    def _infer_semantic_parent_pairs(
+        cols: list[str],
+        paired_constraints: list[dict] | None = None,
+        field_constraints: dict[str, dict] | None = None,
+    ) -> list[tuple[str, str]]:
+        """Detect parent->child entity relationships like merchant_category->merchant_name or department->position."""
+        fc_map = field_constraints or {}
+        already_paired = {c for dep in (paired_constraints or []) for c in dep.get("columns", [])}
+        cols_l = {c.lower(): c for c in cols}
+        pairs: list[tuple[str, str]] = []
+
+        def _is_unconstrained_entity(col: str) -> bool:
+            if col in already_paired:
+                return False
+            fc = fc_map.get(col) or {}
+            return not fc.get("allowed_values") and not fc.get("id_prefix") and not fc.get("format_type")
+
+        # 1. Prefix-matched pairs: <prefix>_category / <prefix>_type -> <prefix>_name
+        for col in cols:
+            cl = col.lower()
+            for suffix in ("_category", "_type"):
+                if cl.endswith(suffix):
+                    prefix = cl[: -len(suffix)]
+                    target_name = cols_l.get(f"{prefix}_name")
+                    if target_name and _is_unconstrained_entity(target_name):
+                        pairs.append((col, target_name))
+
+        # 2. Well-known hierarchy pairs (generic across schemas)
+        hierarchy = [
+            (("department", "dept"), ("position", "role", "job_title", "title")),
+            (("country",), ("state", "city")),
+            (("state",), ("city",)),
+            (("category", "industry", "sector"), ("product_name", "merchant_name", "brand", "company_name")),
+        ]
+        for parent_names, child_names in hierarchy:
+            p_col = next((cols_l[p] for p in parent_names if p in cols_l), None)
+            if not p_col:
+                continue
+            for c_name in child_names:
+                c_col = cols_l.get(c_name)
+                if c_col and _is_unconstrained_entity(c_col) and (p_col, c_col) not in pairs:
+                    pairs.append((p_col, c_col))
+
+        return pairs
+
     async def _fetch_semantic_hints(
         self,
         state: GraphState,
         entity_cols: list[str],
         paired_deps: list[dict] | None = None,
         field_constraints: dict[str, dict] | None = None,
-    ) -> tuple[dict[str, list[str]], list[dict]]:
+        semantic_parent_pairs: list[tuple[str, str]] | None = None,
+    ) -> tuple[dict[str, list[str]], list[dict], dict[str, dict]]:
         import re
         from pydantic import BaseModel, Field
 
@@ -272,9 +324,19 @@ class RequirementAgent(BaseAgent):
             value_column: str
             pairs: list[PairedKV] = Field(default_factory=list)
 
+        class CategoryGroupPool(BaseModel):
+            parent_value: str
+            child_values: list[str] = Field(default_factory=list)
+
+        class SemanticParentChildPool(BaseModel):
+            key_column: str
+            value_column: str
+            groups: list[CategoryGroupPool] = Field(default_factory=list)
+
         class SemanticDomainHints(BaseModel):
             pools: list[ColumnSamplePool] = Field(default_factory=list)
             paired_mappings: list[PairedColumnMapping] = Field(default_factory=list)
+            parent_child_pools: list[SemanticParentChildPool] = Field(default_factory=list)
 
         fc_map = field_constraints or {}
         deps = paired_deps or []
@@ -293,15 +355,25 @@ class RequirementAgent(BaseAgent):
                     "seed_examples": dep.get("mapping", {}),
                 })
 
+        parent_child_summary = []
+        for k_col, v_col in (semantic_parent_pairs or []):
+            parent_child_summary.append({
+                "key_column": k_col,
+                "value_column": v_col,
+                "parent_values": (fc_map.get(k_col) or {}).get("allowed_values", []),
+            })
+
         sys_p = (
             "Given domain context and column names, return 8-12 realistic, diverse sample values "
-            "for each independent descriptive column, AND for any requested paired column dependencies, "
-            "return accurate paired key->value mappings covering every required key and respecting patterns."
+            "for each independent descriptive column, accurate paired key->value mappings for explicit "
+            "paired dependencies, AND for any parent->child semantic column pairs, return 4-6 realistic "
+            "child values per parent value so values stay semantically coherent (e.g. merchants match category, roles match department)."
         )
         usr_p = (
             f"Domain context:\n{state.user_request}\n"
             f"Independent columns needing realistic entity values: {entity_cols}\n"
-            f"Paired column dependencies needing exact mappings: {dep_summary}"
+            f"Paired column dependencies needing exact mappings: {dep_summary}\n"
+            f"Parent->child semantic column pairs needing category-aligned value pools: {parent_child_summary}"
         )
         res = await self.ainvoke_structured(
             sys_p, usr_p, SemanticDomainHints, fallback=SemanticDomainHints(), state=state
@@ -312,6 +384,22 @@ class RequirementAgent(BaseAgent):
             for p in (res.pools or [])
             if p.column_name and p.sample_values
         }
+
+        paired_semantic_hints: dict[str, dict] = {}
+        for item in (res.parent_child_pools or []):
+            if not item.key_column or not item.value_column or not item.groups:
+                continue
+            group_map = {}
+            for grp in item.groups:
+                p_val = str(grp.parent_value).strip()
+                c_vals = [str(v).strip() for v in (grp.child_values or []) if str(v).strip()]
+                if p_val and c_vals:
+                    group_map[p_val] = c_vals
+            if group_map:
+                paired_semantic_hints[item.value_column] = {
+                    "key_column": item.key_column,
+                    "pools": group_map,
+                }
 
         updated_deps: list[dict] = []
         llm_pair_map = {(m.key_column, m.value_column): m.pairs for m in (res.paired_mappings or [])}
@@ -345,7 +433,7 @@ class RequirementAgent(BaseAgent):
                 "source": "llm+prompt" if merged_map else dep.get("source", "prompt"),
             })
 
-        return pools, updated_deps
+        return pools, updated_deps, paired_semantic_hints
 
 
 requirement_agent = RequirementAgent()

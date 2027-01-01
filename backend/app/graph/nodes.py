@@ -70,20 +70,21 @@ async def node_capability_check(state: GraphState) -> GraphState:
         r'\bone[ -_]to[ -_]many\b',
     ]
     
-    # Table name patterns (multiple distinct table names mentioned)
-    # Look for patterns like "Customers Table", "Products Table", "Orders Table" etc.
-    table_section_pattern = r'(?:table[s]?\s*(?:[:=]|is|include[s]?))?\s*[\w\s,]+)'
-    
     # Count distinct table name mentions
     table_names = set()
     # Pattern: "Customers Table", "Products Table", "Orders Table", etc.
     table_mentions = re.findall(r'(\w+)\s+table', prompt_lower)
     table_names.update(table_mentions)
-    
-    # Also look for plural entities that suggest tables
-    entity_patterns = r'(customers|products|orders|payments|invoices|items|employees|students|classes|courses)'
-    entity_matches = re.findall(entity_patterns, prompt_lower)
-    table_names.update(entity_matches)
+
+    # Also look for plural entities that suggest tables when structural table cues exist
+    entity_patterns = r'\b(customers|products|orders|payments|invoices|items|employees|students|classes|courses|patients|appointments|diagnoses)\b'
+    entity_matches = set(re.findall(entity_patterns, prompt_lower))
+    has_table_structure = bool(
+        re.search(r'\btable\s+\d+\b|\b(?:two|three|four|five|\d+)\s+(?:related\s+)?tables\b', prompt_lower)
+        or len(re.findall(r'(?:^|\n)\s*\d+[.)]\s*[A-Za-z_ ]+(?:\(\s*\d+\s*records?\s*\)|table)', prompt_lower)) >= 2
+    )
+    if has_table_structure:
+        table_names.update(entity_matches)
     
     # Look for foreign key relationship language
     fk_indicators = [

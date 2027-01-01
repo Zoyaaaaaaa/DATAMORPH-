@@ -74,6 +74,7 @@ class GenerationAgent(BaseAgent):
                 conditional_rules = requirement.conditional_rules if requirement else []
                 paired_constraints = requirement.paired_constraints if requirement else []
                 semantic_hints = requirement.semantic_hints if requirement else {}
+                paired_semantic_hints = requirement.paired_semantic_hints if requirement else {}
 
                 # Use chunked generation with all-or-nothing validation in a worker thread
                 self.record_log(
@@ -92,6 +93,7 @@ class GenerationAgent(BaseAgent):
                     paired_constraints,
                     semantic_hints,
                     conditional_rules,
+                    paired_semantic_hints,
                 )
                 for entry in chunk_logs:
                     self.record_log(state, entry)
@@ -372,11 +374,27 @@ class GenerationAgent(BaseAgent):
         eps = 1.0 if is_int else 0.01
         lo_strict = False
         hi_strict = False
+        excluded_nums: set[float] = set()
+        allowed_num_set: Optional[list[float]] = None
 
         for p in active_preds:
             op = p.get("op")
             val = p.get("value")
-            if op == "between" and isinstance(val, (list, tuple)) and len(val) == 2:
+            if op == "==" and val is not None:
+                v_f = float(val)
+                lo = max(lo, v_f)
+                hi = min(hi, v_f)
+            elif op == "!=" and val is not None:
+                excluded_nums.add(float(val))
+            elif op == "in" and isinstance(val, (list, tuple, set)):
+                cand_floats = [float(x) for x in val]
+                allowed_num_set = (
+                    cand_floats if allowed_num_set is None
+                    else [x for x in allowed_num_set if x in cand_floats]
+                )
+            elif op == "not_in" and isinstance(val, (list, tuple, set)):
+                excluded_nums.update(float(x) for x in val)
+            elif op == "between" and isinstance(val, (list, tuple)) and len(val) == 2:
                 lo = max(lo, float(val[0]))
                 hi = min(hi, float(val[1]))
             elif op == ">=" and val is not None:
@@ -401,17 +419,43 @@ class GenerationAgent(BaseAgent):
         if lo > hi:
             raise ValueError(f"Unsatisfiable conditional numeric bounds on '{col}': [{lo}, {hi}]")
 
+        if allowed_num_set is not None:
+            valid_nums = [
+                v for v in allowed_num_set
+                if lo <= v <= hi and v not in excluded_nums
+            ]
+            if not valid_nums:
+                raise ValueError(f"Unsatisfiable numeric set on '{col}': {active_preds}")
+            pick = float(rng.choice(valid_nums))
+            return int(round(pick)) if is_int else round(pick, 2)
+
         if is_int:
             i_lo = int(np.ceil(lo))
             i_hi = int(np.floor(hi))
             if i_lo > i_hi:
                 raise ValueError(f"Unsatisfiable integer bounds on '{col}': [{i_lo}, {i_hi}]")
-            return int(rng.integers(i_lo, i_hi + 1))
+            if i_lo == i_hi and float(i_lo) in excluded_nums:
+                raise ValueError(f"Unsatisfiable integer exclusions on '{col}': {active_preds}")
+            for _ in range(32):
+                cand_i = int(rng.integers(i_lo, i_hi + 1))
+                if float(cand_i) not in excluded_nums:
+                    return cand_i
+            valid_range = [v for v in range(i_lo, i_hi + 1) if float(v) not in excluded_nums]
+            if not valid_range:
+                raise ValueError(f"Unsatisfiable integer exclusions on '{col}': {active_preds}")
+            return int(rng.choice(valid_range))
 
         if abs(hi - lo) < 1e-9:
-            return round(lo, 2)
-        sampled = round(float(rng.uniform(lo, hi)), 2)
-        return min(max(sampled, round(lo, 2)), round(hi, 2))
+            val_eq = round(lo, 2)
+            if val_eq in excluded_nums:
+                raise ValueError(f"Unsatisfiable float bounds/exclusions on '{col}': {active_preds}")
+            return val_eq
+        for _ in range(32):
+            sampled = round(float(rng.uniform(lo, hi)), 2)
+            sampled = min(max(sampled, round(lo, 2)), round(hi, 2))
+            if sampled not in excluded_nums:
+                return sampled
+        return min(max(round(lo, 2), round(lo, 2)), round(hi, 2))
 
     @staticmethod
     def _enforce_conditional_rules(
@@ -481,6 +525,7 @@ class GenerationAgent(BaseAgent):
         paired_constraints: Optional[List[Dict[str, Any]]] = None,
         semantic_hints: Optional[Dict[str, List[str]]] = None,
         conditional_rules: Optional[List[Dict[str, Any]]] = None,
+        paired_semantic_hints: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Tuple[Optional[pd.DataFrame], List[str], Optional[str]]:
         """Generate data in chunks with all-or-nothing validation.
 
@@ -513,6 +558,7 @@ class GenerationAgent(BaseAgent):
                 semantic_hints=semantic_hints,
                 row_offset=global_row_offset,
                 conditional_rules=conditional_rules,
+                paired_semantic_hints=paired_semantic_hints,
             )
 
             check = validate_synthetic_dataframe(
@@ -569,11 +615,13 @@ class GenerationAgent(BaseAgent):
         semantic_hints: Optional[Dict[str, List[str]]] = None,
         row_offset: int = 0,
         conditional_rules: Optional[List[Dict[str, Any]]] = None,
+        paired_semantic_hints: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> pd.DataFrame:
         rng = np.random.default_rng(random_seed or 42)
         req_lower = (user_request or "").lower()
         fc_map = field_constraints or {}
         hints_map = semantic_hints or {}
+        paired_sem_map = paired_semantic_hints or {}
         cross_rules = cross_column_rules or []
         paired_list = paired_constraints or []
         data: Dict[str, Any] = {}
@@ -614,7 +662,11 @@ class GenerationAgent(BaseAgent):
             "Nikhil Agarwal", "Shreya Banerjee", "Tanmay Kulkarni", "Aditi Tiwari", "Manish Bansal",
         ]
 
-        entity_name_keywords = ("hotel", "company", "product", "store", "restaurant", "airline", "bank", "branch", "project", "hospital")
+        entity_name_keywords = (
+            "hotel", "company", "product", "store", "restaurant", "airline",
+            "bank", "branch", "project", "hospital", "merchant", "vendor",
+            "supplier", "brand", "organization", "org",
+        )
 
         for col in columns:
             if col in data:
@@ -702,12 +754,19 @@ class GenerationAgent(BaseAgent):
 
             elif "name" in col_l:
                 if any(ek in col_l for ek in entity_name_keywords):
-                    hotels = [
-                        "The Taj Mahal Palace", "Oberoi Udaivilas", "ITC Grand Chola",
-                        "Leela Palace Bengaluru", "JW Marriott Juhu", "Radisson Blu Plaza",
-                        "Hyatt Regency", "Novotel Imagicaa", "Trident Nariman Point", "Alila Diwa",
-                    ]
-                    data[col] = rng.choice(hotels, size=target_rows)
+                    if "hotel" in col_l:
+                        entity_pool = [
+                            "The Taj Mahal Palace", "Oberoi Udaivilas", "ITC Grand Chola",
+                            "Leela Palace Bengaluru", "JW Marriott Juhu", "Radisson Blu Plaza",
+                            "Hyatt Regency", "Novotel Imagicaa", "Trident Nariman Point", "Alila Diwa",
+                        ]
+                    else:
+                        entity_pool = [
+                            "Northstar Retail", "Metro Grocers", "Apex Logistics", "Summit Healthcare",
+                            "Horizon Travel", "City Utilities", "Vanguard Goods", "BlueRiver Services",
+                            "Pinnacle Foods", "Crestline Supply",
+                        ]
+                    data[col] = rng.choice(entity_pool, size=target_rows)
                 else:
                     replace = target_rows > len(full_names)
                     data[col] = rng.choice(full_names, size=target_rows, replace=replace)
@@ -842,6 +901,25 @@ class GenerationAgent(BaseAgent):
                 data[col] = rng.integers(10, 100, size=target_rows)
 
         df = pd.DataFrame(data, columns=columns)
+
+        # 3b. Align child descriptive entities to parent category columns when semantic hints exist
+        for child_col, sem_spec in paired_sem_map.items():
+            if child_col not in df.columns:
+                continue
+            key_col = sem_spec.get("key_column")
+            group_pools = sem_spec.get("pools") or {}
+            if not key_col or key_col not in df.columns or not group_pools:
+                continue
+            pool_ci = {str(k).strip().lower(): v for k, v in group_pools.items() if v}
+            aligned_vals = []
+            for idx in df.index:
+                k_val = str(df.at[idx, key_col]).strip().lower()
+                cands = pool_ci.get(k_val)
+                if cands:
+                    aligned_vals.append(str(rng.choice(cands)))
+                else:
+                    aligned_vals.append(df.at[idx, child_col])
+            df[child_col] = aligned_vals
 
         # 4. Enforce cross-column ordering rules (dates and numerics, any domain)
         for rule in cross_rules:

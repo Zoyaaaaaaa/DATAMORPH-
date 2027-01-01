@@ -403,7 +403,7 @@ def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[s
             field_segments[col] = line[start:stop]
 
         range_pattern = re.compile(
-            r"(?:between|from)\s+[\d,]+(?:\.\d+)?\s+(?:and|to|-)\s+[\d,]+(?:\.\d+)?"
+            r"(?:between|from)\s+[$€£₹]?\s*[\d,]+(?:\.\d+)?\s+(?:and|to|-)\s+[$€£₹]?\s*[\d,]+(?:\.\d+)?"
             r"|\b\d[\d,]*(?:\.\d+)?\s*[-–]\s*\d[\d,]*(?:\.\d+)?\b",
             re.IGNORECASE,
         )
@@ -603,16 +603,16 @@ def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[s
                     fc["date_max"] = y_max
                 continue
 
-            # 4. Numeric range e.g. "between 1 and 6" or "between 2000 and 100000"
+            # 4. Numeric range e.g. "between 1 and 6" or "between $2,000 and $100,000"
             line_no_dates = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", "", constraint_line)
             m_num = re.search(
-                r"(?:between|from)\s+([\d,]+(?:\.\d+)?)\s+(?:and|to|-)\s+([\d,]+(?:\.\d+)?)",
+                r"(?:between|from)\s+[$€£₹]?\s*([\d,]+(?:\.\d+)?)\s+(?:and|to|-)\s+[$€£₹]?\s*([\d,]+(?:\.\d+)?)",
                 line_no_dates,
                 re.IGNORECASE,
             )
             if not m_num:
                 m_num = re.search(
-                    r"\b(\d[\d,]*(?:\.\d+)?)\s*[-–]\s*(\d[\d,]*(?:\.\d+)?)\b",
+                    r"(?:[$€£₹]\s*)?(\d[\d,]*(?:\.\d+)?)\s*[-–]\s*(?:[$€£₹]\s*)?(\d[\d,]*(?:\.\d+)?)\b",
                     line_no_dates,
                 )
             if m_num:
@@ -630,14 +630,42 @@ def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[s
                         _tighten_min(fc, 1 if fc.get("is_int") is True else 0.01)
                 elif re.search(r"\bnon[-\s]?negative\b", constraint_line_lower):
                     _tighten_min(fc, 0, is_int=fc.get("is_int"))
-                m_ge = re.search(r"(?:>=|at\s+least|minimum\s+(?:of\s+)?|no\s+less\s+than)\s*([\d,]+(?:\.\d+)?)", line_no_dates, re.IGNORECASE)
+                m_ge = re.search(
+                    r"(?:>=|at\s+least|minimum\s+(?:of\s+)?|no\s+less\s+than)\s*[$€£₹]?\s*([\d,]+(?:\.\d+)?)",
+                    line_no_dates,
+                    re.IGNORECASE,
+                )
                 if m_ge:
                     v_s = m_ge.group(1)
                     _tighten_min(fc, _parse_num(v_s), is_int=_is_int_token(v_s))
-                m_le = re.search(r"(?:<=|at\s+most|maximum\s+(?:of\s+)?|no\s+more\s+than|up\s+to)\s*([\d,]+(?:\.\d+)?)", line_no_dates, re.IGNORECASE)
+                else:
+                    m_gt = re.search(
+                        r"(?:>|strictly\s+greater\s+than|greater\s+than|more\s+than)\s*[$€£₹]?\s*([\d,]+(?:\.\d+)?)",
+                        line_no_dates,
+                        re.IGNORECASE,
+                    )
+                    if m_gt:
+                        v_s = m_gt.group(1)
+                        is_i = _is_int_token(v_s) and fc.get("is_int", True)
+                        _tighten_min(fc, _parse_num(v_s) + (1 if is_i else 0.01), is_int=is_i)
+                m_le = re.search(
+                    r"(?:<=|at\s+most|maximum\s+(?:of\s+)?|no\s+more\s+than|up\s+to)\s*[$€£₹]?\s*([\d,]+(?:\.\d+)?)",
+                    line_no_dates,
+                    re.IGNORECASE,
+                )
                 if m_le:
                     v_s = m_le.group(1)
                     _tighten_max(fc, _parse_num(v_s), is_int=_is_int_token(v_s))
+                else:
+                    m_lt = re.search(
+                        r"(?:<|strictly\s+less\s+than|less\s+than|below|under)\s*[$€£₹]?\s*([\d,]+(?:\.\d+)?)",
+                        line_no_dates,
+                        re.IGNORECASE,
+                    )
+                    if m_lt:
+                        v_s = m_lt.group(1)
+                        is_i = _is_int_token(v_s) and fc.get("is_int", True)
+                        _tighten_max(fc, _parse_num(v_s) - (1 if is_i else 0.01), is_int=is_i)
 
     if global_no_dup_id:
         for col in known_cols:
@@ -838,13 +866,13 @@ def _parse_single_predicate(
     # 2. Numeric range: between X and Y
     rhs_no_dates = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", "", rhs_full)
     m_num_range = re.search(
-        r"(?:must\s+be\s+|should\s+be\s+)?(?:between|from)\s+([\d,]+(?:\.\d+)?)\s+(?:and|to|-)\s+([\d,]+(?:\.\d+)?)",
+        r"(?:must\s+be\s+|should\s+be\s+)?(?:between|from)\s+[$€£₹]?\s*([\d,]+(?:\.\d+)?)\s+(?:and|to|-)\s+[$€£₹]?\s*([\d,]+(?:\.\d+)?)",
         rhs_no_dates,
         re.IGNORECASE,
     )
     if not m_num_range:
         m_num_range = re.search(
-            r"\b(\d[\d,]*(?:\.\d+)?)\s*[-–]\s*(\d[\d,]*(?:\.\d+)?)\b",
+            r"(?:[$€£₹]\s*)?(\d[\d,]*(?:\.\d+)?)\s*[-–]\s*(?:[$€£₹]\s*)?(\d[\d,]*(?:\.\d+)?)\b",
             rhs_no_dates,
         )
     if m_num_range:
@@ -866,7 +894,7 @@ def _parse_single_predicate(
     ]
     for pat, op in ineq_patterns:
         m_ineq = re.search(
-            rf"(?:must\s+be\s+|should\s+be\s+|is\s+|are\s+)?{pat}\s*([\d,]+(?:\.\d+)?)\b",
+            rf"(?:must\s+be\s+|should\s+be\s+|is\s+|are\s+)?{pat}\s*[$€£₹]?\s*([\d,]+(?:\.\d+)?)\b",
             rhs_no_dates,
             re.IGNORECASE,
         )
@@ -890,8 +918,9 @@ def _parse_single_predicate(
         if vals:
             if len(vals) == 1:
                 v0: Any = vals[0]
-                if not allowed_values and re.match(r"^-?\d[\d,]*(?:\.\d+)?$", str(v0)):
-                    v0 = int(_parse_num(str(v0))) if _is_int_token(str(v0)) else _parse_num(str(v0))
+                v0_num = re.sub(r"^[$€£₹]\s*", "", str(v0))
+                if not allowed_values and re.match(r"^-?\d[\d,]*(?:\.\d+)?$", v0_num):
+                    v0 = int(_parse_num(v0_num)) if _is_int_token(v0_num) else _parse_num(v0_num)
                 return {"column": col, "op": "!=", "value": v0}
             return {"column": col, "op": "not_in", "value": vals}
 
@@ -906,8 +935,9 @@ def _parse_single_predicate(
         if vals:
             if len(vals) == 1:
                 v0 = vals[0]
-                if not allowed_values and re.match(r"^-?\d[\d,]*(?:\.\d+)?$", str(v0)):
-                    v0 = int(_parse_num(str(v0))) if _is_int_token(str(v0)) else _parse_num(str(v0))
+                v0_num = re.sub(r"^[$€£₹]\s*", "", str(v0))
+                if not allowed_values and re.match(r"^-?\d[\d,]*(?:\.\d+)?$", v0_num):
+                    v0 = int(_parse_num(v0_num)) if _is_int_token(v0_num) else _parse_num(v0_num)
                 return {"column": col, "op": "==", "value": v0}
             return {"column": col, "op": "in", "value": vals}
 

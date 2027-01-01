@@ -49,6 +49,7 @@ class GenerationRequirement(BaseModel):
     conditional_rules: List[Dict[str, Any]] = Field(default_factory=list)
     paired_constraints: List[Dict[str, Any]] = Field(default_factory=list)
     semantic_hints: Dict[str, List[str]] = Field(default_factory=dict)
+    paired_semantic_hints: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
     ambiguities: List[str] = Field(default_factory=list)
     clarification_questions: List[str] = Field(default_factory=list)
 

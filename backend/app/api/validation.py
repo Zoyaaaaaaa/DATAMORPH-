@@ -63,6 +63,16 @@ def _convert_constraints(constraints: Dict[str, Any]) -> tuple:
             fc_dict["date_min"] = fc["date_min"]
         if fc.get("date_max"):
             fc_dict["date_max"] = fc["date_max"]
+        if fc.get("id_regex"):
+            fc_dict["id_regex"] = fc["id_regex"]
+        if fc.get("pattern"):
+            fc_dict["pattern"] = fc["pattern"]
+        if fc.get("format_type"):
+            fc_dict["format_type"] = fc["format_type"]
+        if fc.get("digit_length") is not None:
+            fc_dict["digit_length"] = fc["digit_length"]
+        if fc.get("alpha_length") is not None:
+            fc_dict["alpha_length"] = fc["alpha_length"]
         field_constraints[col] = fc_dict
 
     cross_column_rules = constraints.get("cross_column_rules") or []
@@ -76,9 +86,13 @@ def _extract_violations(
     required_columns: List[str],
     field_constraints: Dict[str, Dict[str, Any]],
     validation_result: Dict[str, Any],
+    cross_column_rules: Optional[List[Dict[str, str]]] = None,
     conditional_rules: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """Extract specific violations with record IDs."""
+    import re
+    from app.tools.constraints import _format_cell_for_pattern
+
     violations = []
 
     # Get the ID column for record identification
@@ -125,11 +139,27 @@ def _extract_violations(
                     "violation_type": "duplicate"
                 })
 
-    # Check for numeric range violations
+    # Check for numeric range violations (skip when date_min/date_max handles dates)
     for col, fc in field_constraints.items():
         if col not in df.columns:
             continue
-        if "min" in fc or "max" in fc:
+        if ("date_min" in fc or "date_max" in fc):
+            parsed_dates = pd.to_datetime(df[col], errors="coerce")
+            bad_date = parsed_dates.isna()
+            if fc.get("date_min"):
+                bad_date |= parsed_dates < pd.to_datetime(fc["date_min"])
+            if fc.get("date_max"):
+                bad_date |= parsed_dates > pd.to_datetime(fc["date_max"])
+            for idx in df[bad_date].index:
+                record_id = df.loc[idx, id_col]
+                violations.append({
+                    "record_id": str(record_id),
+                    "field": col,
+                    "actual_value": df.loc[idx, col],
+                    "expected": f"date between {fc.get('date_min')} and {fc.get('date_max')}",
+                    "violation_type": "date_range_violation",
+                })
+        elif "min" in fc or "max" in fc:
             min_val = fc.get("min")
             max_val = fc.get("max")
             numeric_values = pd.to_numeric(df[col], errors="coerce")
@@ -148,6 +178,20 @@ def _extract_violations(
                     "violation_type": "range_violation",
                 })
 
+        regex_str = fc.get("id_regex") or fc.get("pattern")
+        if regex_str:
+            pat = re.compile(regex_str)
+            for idx in df.index:
+                cell_str = _format_cell_for_pattern(df.loc[idx, col])
+                if cell_str and not pat.match(cell_str):
+                    violations.append({
+                        "record_id": str(df.loc[idx, id_col]),
+                        "field": col,
+                        "actual_value": df.loc[idx, col],
+                        "expected": f"pattern {regex_str}",
+                        "violation_type": "format_violation",
+                    })
+
     # Check for allowed values violations
     for col, fc in field_constraints.items():
         if col not in df.columns:
@@ -165,6 +209,41 @@ def _extract_violations(
                     "expected": f"one of {sorted(allowed)}",
                     "violation_type": "invalid_value"
                 })
+
+        # Check cross-column comparison rules
+    for rule in (cross_column_rules or []):
+        left_col = rule.get("left")
+        right_col = rule.get("right")
+        op = rule.get("op", ">")
+        if not left_col or not right_col or left_col not in df.columns or right_col not in df.columns:
+            continue
+        l_dt = pd.to_datetime(df[left_col], errors="coerce")
+        r_dt = pd.to_datetime(df[right_col], errors="coerce")
+        if not l_dt.isna().any() and not r_dt.isna().any():
+            l_cmp, r_cmp = l_dt, r_dt
+        else:
+            l_cmp = pd.to_numeric(df[left_col], errors="coerce")
+            r_cmp = pd.to_numeric(df[right_col], errors="coerce")
+        if l_cmp.isna().any() or r_cmp.isna().any():
+            bad_mask = pd.Series(True, index=df.index)
+        elif op == ">":
+            bad_mask = ~(l_cmp > r_cmp)
+        elif op == "<":
+            bad_mask = ~(l_cmp < r_cmp)
+        elif op == ">=":
+            bad_mask = ~(l_cmp >= r_cmp)
+        elif op == "<=":
+            bad_mask = ~(l_cmp <= r_cmp)
+        else:
+            bad_mask = pd.Series(False, index=df.index)
+        for idx in df[bad_mask].index:
+            violations.append({
+                "record_id": str(df.loc[idx, id_col]),
+                "field": left_col,
+                "actual_value": df.loc[idx, left_col],
+                "expected": f"{left_col} {op} {right_col} ({df.loc[idx, right_col]})",
+                "violation_type": "cross_column_violation",
+            })
 
     # Check for conditional rules violations
     if conditional_rules:
@@ -232,6 +311,7 @@ async def start_validation(
             required_columns,
             field_constraints,
             validation_result,
+            cross_column_rules=cross_column_rules,
             conditional_rules=conditional_rules,
         )
 

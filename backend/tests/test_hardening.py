@@ -543,3 +543,124 @@ def test_validation_api_reports_conditional_violations(tmp_path, monkeypatch):
     assert body["decision"] == "REJECT"
     assert body["invalid_records"] == 2
     assert any(v["violation_type"] == "conditional_rule_violation" for v in body["violations"])
+
+
+def test_currency_numeric_equality_semantic_hints_and_capability_detection(tmp_path, monkeypatch):
+    from app.graph.nodes import node_capability_check
+
+    monkeypatch.setattr(settings, "SYNTHETIC_DATA_DIR", tmp_path / "synth")
+
+    # 1. Currency symbols & numeric == / != solver
+    prompt = """Generate 30 e-commerce orders and payments summary records.
+Each record must contain:
+- order_id: format ORD001, ORD002
+- amount: between $50 and $1,000
+- shipping_fee: between $0 and $50
+- merchant_category: One of Retail, Travel
+- merchant_name: Merchant name
+
+Business constraints:
+- If amount >= $500, shipping_fee must be $0
+- If amount < $500, shipping_fee cannot be 0"""
+
+    # Single-table prompt mentioning plural nouns ("orders and payments") must remain supported
+    cap_state = asyncio.run(node_capability_check(GraphState(user_request=prompt)))
+    assert cap_state.capability_check is not None
+    assert cap_state.capability_check.supported is True
+
+    # Multi-table explicit prompt must still be marked unsupported
+    multi_prompt = (
+        "Generate 2 tables:\n1. Customers Table (10 records)\n2. Orders Table (20 records)\n"
+        "orders.customer_id foreign key to customers"
+    )
+    multi_cap = asyncio.run(node_capability_check(GraphState(user_request=multi_prompt)))
+    assert multi_cap.capability_check.supported is False
+
+    cols, _ = extract_explicit_columns(prompt)
+    fc = extract_field_constraints(prompt, cols)
+    cond = extract_conditional_rules(prompt, cols, fc)
+    assert fc["amount"]["min"] == 50
+    assert fc["amount"]["max"] == 1000
+    assert len(cond) == 2
+
+    df, _, err = GenerationAgent._generate_chunked_with_validation(
+        user_request=prompt,
+        target_rows=30,
+        random_seed=99,
+        columns=cols,
+        field_constraints=fc,
+        conditional_rules=cond,
+        paired_semantic_hints={
+            "merchant_name": {
+                "key_column": "merchant_category",
+                "pools": {
+                    "Retail": ["Target", "Walmart"],
+                    "Travel": ["Delta Airlines", "Hilton"],
+                },
+            }
+        },
+    )
+    assert err is None
+    assert df is not None
+    for rec in df.to_dict(orient="records"):
+        if rec["amount"] >= 500:
+            assert rec["shipping_fee"] == 0
+        else:
+            assert rec["shipping_fee"] != 0
+        if rec["merchant_category"] == "Retail":
+            assert rec["merchant_name"] in ("Target", "Walmart")
+        else:
+            assert rec["merchant_name"] in ("Delta Airlines", "Hilton")
+
+
+def test_validation_api_extracts_pattern_date_and_cross_column_violations(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "API_ACCESS_TOKEN", "test-secret")
+    monkeypatch.setattr(settings, "UPLOAD_DIR", tmp_path / "uploads")
+    monkeypatch.setattr(settings, "MAX_INPUT_ROWS", 1000)
+    monkeypatch.setattr(settings, "MAX_INPUT_COLUMNS", 50)
+    monkeypatch.setattr(settings, "MAX_UPLOAD_BYTES", 1_000_000)
+    datasets._datasets.clear()
+    sessions._sessions.clear()
+
+    api = FastAPI()
+    api.include_router(sessions_router)
+    api.include_router(datasets.router)
+    api.include_router(validation_router)
+    client = TestClient(api)
+    headers = {"Authorization": "Bearer test-secret"}
+
+    session = client.post("/sessions", headers=headers, json={"title": "fmt-val"}).json()
+    csv_bytes = (
+        b"booking_id,check_in_date,check_out_date\n"
+        b"BAD_ID,2023-05-01,2023-04-01\n"
+    )
+    upload = client.post(
+        "/datasets/upload",
+        headers=headers,
+        data={"session_id": session["id"]},
+        files={"file": ("bookings.csv", csv_bytes, "text/csv")},
+    ).json()
+
+    resp = client.post(
+        "/validation/start",
+        headers=headers,
+        json={
+            "dataset_id": upload["dataset_id"],
+            "constraints": {
+                "field_constraints": {
+                    "booking_id": {"id_regex": r"^HTL\d{3}$"},
+                    "check_in_date": {"date_min": "2024-01-01", "date_max": "2024-12-31"},
+                },
+                "cross_column_rules": [
+                    {"left": "check_out_date", "op": ">", "right": "check_in_date"}
+                ],
+            },
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["decision"] == "REJECT"
+    v_types = {v["violation_type"] for v in body["violations"]}
+    assert "format_violation" in v_types
+    assert "date_range_violation" in v_types
+    assert "cross_column_violation" in v_types
