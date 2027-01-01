@@ -664,3 +664,33 @@ def test_validation_api_extracts_pattern_date_and_cross_column_violations(tmp_pa
     assert "format_violation" in v_types
     assert "date_range_violation" in v_types
     assert "cross_column_violation" in v_types
+
+
+def test_symbolic_cross_column_operators_extracted_and_enforced(tmp_path, monkeypatch):
+    from app.tools.constraints import extract_cross_column_rules
+
+    monkeypatch.setattr(settings, "SYNTHETIC_DATA_DIR", tmp_path / "synth")
+    prompt = """Generate 20 insurance claim records.
+Each record must contain:
+- claim_id: format CLM001, CLM002
+- claim_date: Between 2024-01-01 and 2024-06-30
+- settlement_date: Between 2024-01-01 and 2024-12-31
+Business constraints:
+- settlement_date must be >= claim_date"""
+
+    cols, _ = extract_explicit_columns(prompt)
+    fc = extract_field_constraints(prompt, cols)
+    cross = extract_cross_column_rules(prompt, cols)
+    assert {"left": "settlement_date", "op": ">=", "right": "claim_date"} in cross
+
+    df, _, err = GenerationAgent._generate_chunked_with_validation(
+        user_request=prompt,
+        target_rows=20,
+        random_seed=11,
+        columns=cols,
+        field_constraints=fc,
+        cross_column_rules=cross,
+    )
+    assert err is None
+    assert df is not None
+    assert (df["settlement_date"] >= df["claim_date"]).all()

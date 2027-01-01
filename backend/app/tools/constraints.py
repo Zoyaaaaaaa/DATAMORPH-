@@ -426,7 +426,7 @@ def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[s
 
         # Skip pure cross-column rule lines when extracting single-column ranges/enums
         if len(matched_cols) >= 2 and re.search(
-            r"\b(?:must\s+be\s+(?:after|before|greater\s+than|less\s+than)|must\s+match)\b",
+            r"(?:\bmust\s+be\s+(?:on\s+or\s+)?(?:after|before|greater\s+than|less\s+than|>=|<=|>|<)|must\s+match)",
             line_lower,
         ):
             continue
@@ -684,18 +684,20 @@ def extract_cross_column_rules(text: str, columns: List[str]) -> List[Dict[str, 
     cols_lower = {c.lower(): c for c in columns}
 
     op_patterns = [
-        (r"must\s+be\s+(?:strictly\s+)?(?:after|later\s+than|greater\s+than)\b", ">"),
-        (r"must\s+be\s+(?:strictly\s+)?(?:before|earlier\s+than|less\s+than)\b", "<"),
-        (r"must\s+be\s+(?:on\s+or\s+after|greater\s+than\s+or\s+equal\s+to|at\s+least)\b", ">="),
-        (r"must\s+be\s+(?:on\s+or\s+before|less\s+than\s+or\s+equal\s+to|at\s+most)\b", "<="),
+        (r"(?:must\s+be\s+(?:on\s+or\s+after|greater\s+than\s+or\s+equal\s+to|at\s+least)\b|(?:must\s+be\s+|should\s+be\s+)?\s*>=)", ">="),
+        (r"(?:must\s+be\s+(?:on\s+or\s+before|less\s+than\s+or\s+equal\s+to|at\s+most)\b|(?:must\s+be\s+|should\s+be\s+)?\s*<=)", "<="),
+        (r"(?:must\s+be\s+(?:strictly\s+)?(?:after|later\s+than|greater\s+than)\b|(?:must\s+be\s+|should\s+be\s+)?\s*>)", ">"),
+        (r"(?:must\s+be\s+(?:strictly\s+)?(?:before|earlier\s+than|less\s+than)\b|(?:must\s+be\s+|should\s+be\s+)?\s*<)", "<"),
     ]
 
     for raw_line in _normalize_prompt_lines(text):
         line = raw_line.strip().lower()
         if not line:
             continue
-        # Skip lines that look like refinement messages or error reports
+        # Skip lines that look like refinement messages, error reports, or conditional rules
         if re.search(r"\b(?:refinement|violation|error|failed)\b", line):
+            continue
+        if _CONDITIONAL_PREFIX_RE.match(line):
             continue
 
         # Year-gap rule: e.g. "Age at registration must be >= 18 years" or "<col1> >= 18 years after <col2>"
