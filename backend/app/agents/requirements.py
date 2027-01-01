@@ -55,6 +55,7 @@ class RequirementAgent(BaseAgent):
 
         from app.tools.constraints import (
             AmbiguousConstraintError,
+            extract_conditional_rules,
             extract_cross_column_rules,
             extract_explicit_columns,
             extract_field_constraints,
@@ -89,6 +90,9 @@ class RequirementAgent(BaseAgent):
         try:
             parsed_field_constraints = extract_field_constraints(state.user_request, cols)
             parsed_cross_rules = extract_cross_column_rules(state.user_request, cols)
+            parsed_conditional_rules = extract_conditional_rules(
+                state.user_request, cols, parsed_field_constraints
+            )
             parsed_paired_deps = extract_paired_dependencies(state.user_request, cols)
         except AmbiguousConstraintError as exc:
             state.error = str(exc)
@@ -119,6 +123,7 @@ class RequirementAgent(BaseAgent):
                     required_columns=required_cols,
                     field_constraints=parsed_field_constraints,
                     cross_column_rules=parsed_cross_rules,
+                    conditional_rules=parsed_conditional_rules,
                     paired_constraints=parsed_paired_deps,
                     ambiguities=["LLM unavailable; using deterministic specification parser"],
                 ),
@@ -148,6 +153,9 @@ class RequirementAgent(BaseAgent):
                 try:
                     parsed_field_constraints = extract_field_constraints(state.user_request, cols)
                     parsed_cross_rules = extract_cross_column_rules(state.user_request, cols)
+                    parsed_conditional_rules = extract_conditional_rules(
+                        state.user_request, cols, parsed_field_constraints
+                    )
                     parsed_paired_deps = extract_paired_dependencies(state.user_request, cols)
                 except AmbiguousConstraintError as exc:
                     state.error = str(exc)
@@ -170,6 +178,17 @@ class RequirementAgent(BaseAgent):
                     if r not in existing:
                         existing.append(r)
                 req.cross_column_rules = existing
+
+            # Extract conditional rules against the final merged field_constraints as well
+            final_cond_rules = extract_conditional_rules(
+                state.user_request, cols, req.field_constraints or parsed_field_constraints
+            )
+            if final_cond_rules or parsed_conditional_rules:
+                existing_cond = list(req.conditional_rules or [])
+                for r in [*parsed_conditional_rules, *final_cond_rules]:
+                    if r not in existing_cond:
+                        existing_cond.append(r)
+                req.conditional_rules = existing_cond
 
             if parsed_paired_deps:
                 req.paired_constraints = parsed_paired_deps
@@ -212,7 +231,8 @@ class RequirementAgent(BaseAgent):
                 state,
                 f"Parsed requirement: operation={req.operation}, target_rows={req.target_rows}, "
                 f"required_columns={req.required_columns}, constrained_fields={list((req.field_constraints or {}).keys())}, "
-                f"cross_column_rules={req.cross_column_rules}, paired_constraints={len(req.paired_constraints)}",
+                f"cross_column_rules={req.cross_column_rules}, conditional_rules={len(req.conditional_rules)}, "
+                f"paired_constraints={len(req.paired_constraints)}",
             )
             state.clarification_questions = req.clarification_questions
             state.clarification_needed = len(req.clarification_questions) > 0

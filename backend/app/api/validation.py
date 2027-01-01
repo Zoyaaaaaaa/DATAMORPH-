@@ -66,11 +66,18 @@ def _convert_constraints(constraints: Dict[str, Any]) -> tuple:
         field_constraints[col] = fc_dict
 
     cross_column_rules = constraints.get("cross_column_rules") or []
+    conditional_rules = constraints.get("conditional_rules") or []
 
-    return constraints.get("required_columns", []), field_constraints, cross_column_rules
+    return constraints.get("required_columns", []), field_constraints, cross_column_rules, conditional_rules
 
 
-def _extract_violations(df: pd.DataFrame, required_columns: List[str], field_constraints: Dict[str, Dict[str, Any]], validation_result: Dict[str, Any]) -> List[Dict[str, Any]]:
+def _extract_violations(
+    df: pd.DataFrame,
+    required_columns: List[str],
+    field_constraints: Dict[str, Dict[str, Any]],
+    validation_result: Dict[str, Any],
+    conditional_rules: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
     """Extract specific violations with record IDs."""
     violations = []
 
@@ -159,6 +166,34 @@ def _extract_violations(df: pd.DataFrame, required_columns: List[str], field_con
                     "violation_type": "invalid_value"
                 })
 
+    # Check for conditional rules violations
+    if conditional_rules:
+        from app.tools.constraints import evaluate_scalar_predicate
+
+        for rule in conditional_rules:
+            when_preds = rule.get("when") or []
+            then_preds = rule.get("then") or []
+            if not when_preds or not then_preds:
+                continue
+            needed_cols = [p.get("column") for p in (*when_preds, *then_preds) if p.get("column")]
+            if not all(c in df.columns for c in needed_cols):
+                continue
+            for idx in df.index:
+                when_ok = all(evaluate_scalar_predicate(df.loc[idx, p["column"]], p) for p in when_preds)
+                if not when_ok:
+                    continue
+                for tp in then_preds:
+                    t_col = tp["column"]
+                    if not evaluate_scalar_predicate(df.loc[idx, t_col], tp):
+                        record_id = df.loc[idx, id_col]
+                        violations.append({
+                            "record_id": str(record_id),
+                            "field": t_col,
+                            "actual_value": df.loc[idx, t_col],
+                            "expected": f"{tp.get('op')} {tp.get('value')} when {when_preds}",
+                            "violation_type": "conditional_rule_violation",
+                        })
+
     return violations
 
 
@@ -177,7 +212,9 @@ async def start_validation(
         df = _load_dataset(payload.dataset_id, owner_id)
 
         # Convert constraints
-        required_columns, field_constraints, cross_column_rules = _convert_constraints(payload.constraints)
+        required_columns, field_constraints, cross_column_rules, conditional_rules = _convert_constraints(
+            payload.constraints
+        )
 
         # Validate using existing deterministic validation logic
         validation_result = validate_synthetic_dataframe(
@@ -186,10 +223,17 @@ async def start_validation(
             required_columns=required_columns,
             field_constraints=field_constraints,
             cross_column_rules=cross_column_rules,
+            conditional_rules=conditional_rules,
         )
 
         # Extract specific violations
-        violations = _extract_violations(df, required_columns, field_constraints, validation_result)
+        violations = _extract_violations(
+            df,
+            required_columns,
+            field_constraints,
+            validation_result,
+            conditional_rules=conditional_rules,
+        )
 
         # Calculate statistics
         total_records = len(df)

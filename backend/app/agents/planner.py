@@ -61,14 +61,20 @@ class PlannerAgent(BaseAgent):
     ) -> GenerationPlan:
         op = requirement.operation
 
-        # Strict business rules or explicit cross-column constraints -> Deterministic RuleBased synthesis
-        has_strict_rules = bool(requirement.field_constraints or requirement.cross_column_rules)
+        # Strict business rules or explicit cross-column/conditional constraints -> Deterministic RuleBased synthesis
+        has_strict_rules = bool(
+            requirement.field_constraints
+            or requirement.cross_column_rules
+            or requirement.conditional_rules
+        )
         if not has_dataset and has_strict_rules:
             return GenerationPlan(
                 generator="RuleBased",
                 dataset_type="single_table",
                 scale=1.0,
-                preserve_relationships=bool(requirement.cross_column_rules),
+                preserve_relationships=bool(
+                    requirement.cross_column_rules or requirement.conditional_rules
+                ),
                 constraints=list((requirement.field_constraints or {}).keys()),
                 post_generation_actions=["validate_schema", "validate_constraints"],
             )

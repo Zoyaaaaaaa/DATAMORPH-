@@ -46,6 +46,7 @@ class GenerationRequirement(BaseModel):
     required_columns: List[str] = Field(default_factory=list)
     field_constraints: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
     cross_column_rules: List[Dict[str, str]] = Field(default_factory=list)
+    conditional_rules: List[Dict[str, Any]] = Field(default_factory=list)
     paired_constraints: List[Dict[str, Any]] = Field(default_factory=list)
     semantic_hints: Dict[str, List[str]] = Field(default_factory=dict)
     ambiguities: List[str] = Field(default_factory=list)
@@ -108,6 +109,64 @@ class GenerationRequirement(BaseModel):
             if (right, left) in seen_pairs and seen_pairs[(right, left)] == op:
                 raise ValueError(f"Contradictory cross-column rules on '{left}' and '{right}'")
             seen_pairs[(left, right)] = op
+
+        # Validate conditional rules for impossible standalone constraints
+        for rule in self.conditional_rules:
+            for action in rule.get("then") or []:
+                col = action.get("column")
+                op = action.get("op")
+                val = action.get("value")
+                if not col or not op:
+                    continue
+                fc = self.field_constraints.get(col) or {}
+                allowed = fc.get("allowed_values")
+                if op == "between" and isinstance(val, (list, tuple)) and len(val) == 2:
+                    if float(val[0]) > float(val[1]):
+                        raise ValueError(
+                            f"Conditional rule on '{col}': min ({val[0]}) cannot be greater than max ({val[1]})"
+                        )
+                    if "max" in fc and float(val[0]) > float(fc["max"]):
+                        raise ValueError(
+                            f"Conditional rule on '{col}' min ({val[0]}) exceeds global max ({fc['max']})"
+                        )
+                    if "min" in fc and float(val[1]) < float(fc["min"]):
+                        raise ValueError(
+                            f"Conditional rule on '{col}' max ({val[1]}) is below global min ({fc['min']})"
+                        )
+                elif op in ("<=", "<") and val is not None and "min" in fc:
+                    if (op == "<=" and float(val) < float(fc["min"])) or (
+                        op == "<" and float(val) <= float(fc["min"])
+                    ):
+                        raise ValueError(
+                            f"Conditional rule on '{col}' ({op} {val}) contradicts global min ({fc['min']})"
+                        )
+                elif op in (">=", ">") and val is not None and "max" in fc:
+                    if (op == ">=" and float(val) > float(fc["max"])) or (
+                        op == ">" and float(val) >= float(fc["max"])
+                    ):
+                        raise ValueError(
+                            f"Conditional rule on '{col}' ({op} {val}) contradicts global max ({fc['max']})"
+                        )
+                elif allowed:
+                    allowed_set = {str(a) for a in allowed}
+                    if op == "==" and str(val) not in allowed_set:
+                        raise ValueError(
+                            f"Conditional rule on '{col}' requires '{val}', which is not in allowed values {allowed}"
+                        )
+                    elif op == "in" and isinstance(val, (list, tuple, set)):
+                        if not any(str(v) in allowed_set for v in val):
+                            raise ValueError(
+                                f"Conditional rule on '{col}' allows {val}, which is disjoint from {allowed}"
+                            )
+                    elif op == "!=" and allowed_set <= {str(val)}:
+                        raise ValueError(
+                            f"Conditional rule on '{col}' excludes '{val}', leaving no allowed values"
+                        )
+                    elif op == "not_in" and isinstance(val, (list, tuple, set)):
+                        if not (allowed_set - {str(v) for v in val}):
+                            raise ValueError(
+                                f"Conditional rule on '{col}' excludes {val}, leaving no allowed values"
+                            )
 
         # Validate target_rows
         if self.target_rows is not None and self.target_rows < 0:

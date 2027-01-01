@@ -71,6 +71,7 @@ class GenerationAgent(BaseAgent):
 
                 field_constraints = requirement.field_constraints if requirement else {}
                 cross_rules = requirement.cross_column_rules if requirement else []
+                conditional_rules = requirement.conditional_rules if requirement else []
                 paired_constraints = requirement.paired_constraints if requirement else []
                 semantic_hints = requirement.semantic_hints if requirement else {}
 
@@ -90,6 +91,7 @@ class GenerationAgent(BaseAgent):
                     cross_rules,
                     paired_constraints,
                     semantic_hints,
+                    conditional_rules,
                 )
                 for entry in chunk_logs:
                     self.record_log(state, entry)
@@ -119,6 +121,7 @@ class GenerationAgent(BaseAgent):
                         "columns": cols,
                         "field_constraints": field_constraints,
                         "cross_column_rules": cross_rules,
+                        "conditional_rules": conditional_rules,
                         "paired_constraints": paired_constraints,
                         "semantic_hints": semantic_hints,
                     }
@@ -225,10 +228,15 @@ class GenerationAgent(BaseAgent):
                 new_spends.append(round(float(rng.uniform(low, high)), 2))
             synthetic[spend_col] = new_spends
 
-        # Enforce any parsed field-level business constraints
+        # Enforce any parsed field-level and conditional business constraints
         field_constraints = state.requirement.field_constraints if state.requirement else {}
         if field_constraints:
             synthetic = GenerationAgent._apply_constraints_to_df(synthetic, field_constraints, rng)
+        conditional_rules = state.requirement.conditional_rules if state.requirement else []
+        if conditional_rules:
+            synthetic = GenerationAgent._enforce_conditional_rules(
+                synthetic, conditional_rules, field_constraints, rng
+            )
 
         # Write artifacts
         out_csv = output_dir / "synthetic.csv"
@@ -279,6 +287,190 @@ class GenerationAgent(BaseAgent):
         return df
 
     @staticmethod
+    def _sample_ipv4(rng: np.random.Generator, count: int) -> list[str]:
+        first_pool = [10, 45, 52, 64, 104, 138, 151, 172, 185, 192, 203, 208]
+        o1 = rng.choice(first_pool, size=count)
+        o2 = rng.integers(1, 255, size=count)
+        o3 = rng.integers(0, 256, size=count)
+        o4 = rng.integers(1, 255, size=count)
+        return [f"{int(a)}.{int(b)}.{int(c)}.{int(d)}" for a, b, c, d in zip(o1, o2, o3, o4)]
+
+    @staticmethod
+    def _sample_uuid(rng: np.random.Generator, count: int) -> list[str]:
+        raw = rng.integers(0, 256, size=(count, 16), dtype=np.uint8)
+        raw[:, 6] = (raw[:, 6] & 0x0F) | 0x40
+        raw[:, 8] = (raw[:, 8] & 0x3F) | 0x80
+        return [str(uuid.UUID(bytes=bytes(row.tolist()))) for row in raw]
+
+    @staticmethod
+    def _sample_value_for_predicates(
+        col: str,
+        active_preds: List[Dict[str, Any]],
+        fc: Dict[str, Any],
+        rng: np.random.Generator,
+        existing_series: pd.Series,
+    ) -> Any:
+        from app.tools.constraints import evaluate_scalar_predicate
+
+        cat_ops = {"==", "!=", "in", "not_in"}
+        allowed = fc.get("allowed_values")
+        is_categorical = bool(allowed) or any(
+            pred.get("op") in cat_ops and isinstance(pred.get("value"), (str, list, tuple, set))
+            for pred in active_preds
+        )
+        if is_categorical:
+            if allowed:
+                pool = list(allowed)
+            else:
+                eq_candidates: List[str] = []
+                for p in active_preds:
+                    if p.get("op") == "==":
+                        eq_candidates.append(str(p.get("value")))
+                    elif p.get("op") == "in" and isinstance(p.get("value"), (list, tuple, set)):
+                        eq_candidates.extend(str(x) for x in p["value"])
+                pool = eq_candidates or [str(v) for v in existing_series.dropna().unique().tolist()]
+
+            valid = [cand for cand in pool if all(evaluate_scalar_predicate(cand, p) for p in active_preds)]
+            if not valid:
+                raise ValueError(
+                    f"Unsatisfiable conditional constraints on column '{col}': {active_preds}"
+                )
+            chosen = rng.choice(valid)
+            return chosen.item() if hasattr(chosen, "item") else chosen
+
+        is_date = bool(fc.get("date_min") or fc.get("date_max")) or any(
+            p.get("op") == "date_between"
+            or (
+                isinstance(p.get("value"), str)
+                and bool(pd.notna(pd.to_datetime(p.get("value"), errors="coerce")))
+            )
+            for p in active_preds
+        )
+        if is_date:
+            d_lo = pd.to_datetime(fc.get("date_min", "1970-01-01"))
+            d_hi = pd.to_datetime(fc.get("date_max", "2099-12-31"))
+            for p in active_preds:
+                op = p.get("op")
+                val = p.get("value")
+                if op == "date_between" and isinstance(val, (list, tuple)) and len(val) == 2:
+                    d_lo = max(d_lo, pd.to_datetime(val[0]))
+                    d_hi = min(d_hi, pd.to_datetime(val[1]))
+                elif op in (">=", ">") and val is not None:
+                    dv = pd.to_datetime(val) + pd.Timedelta(days=1 if op == ">" else 0)
+                    d_lo = max(d_lo, dv)
+                elif op in ("<=", "<") and val is not None:
+                    dv = pd.to_datetime(val) - pd.Timedelta(days=1 if op == "<" else 0)
+                    d_hi = min(d_hi, dv)
+            if d_lo > d_hi:
+                raise ValueError(f"Unsatisfiable conditional date range on '{col}': [{d_lo}, {d_hi}]")
+            return GenerationAgent._sample_dates(rng, d_lo.strftime("%Y-%m-%d"), d_hi.strftime("%Y-%m-%d"), 1)[0]
+
+        # Numeric constraints
+        lo = float(fc["min"]) if "min" in fc else -1e9
+        hi = float(fc["max"]) if "max" in fc else 1e9
+        is_int = bool(fc.get("is_int", pd.api.types.is_integer_dtype(existing_series)))
+        eps = 1.0 if is_int else 0.01
+        lo_strict = False
+        hi_strict = False
+
+        for p in active_preds:
+            op = p.get("op")
+            val = p.get("value")
+            if op == "between" and isinstance(val, (list, tuple)) and len(val) == 2:
+                lo = max(lo, float(val[0]))
+                hi = min(hi, float(val[1]))
+            elif op == ">=" and val is not None:
+                lo = max(lo, float(val))
+            elif op == ">" and val is not None:
+                v_f = float(val)
+                if v_f >= lo:
+                    lo = v_f
+                    lo_strict = True
+            elif op == "<=" and val is not None:
+                hi = min(hi, float(val))
+            elif op == "<" and val is not None:
+                v_f = float(val)
+                if v_f <= hi:
+                    hi = v_f
+                    hi_strict = True
+
+        if lo_strict:
+            lo += eps
+        if hi_strict:
+            hi -= eps
+        if lo > hi:
+            raise ValueError(f"Unsatisfiable conditional numeric bounds on '{col}': [{lo}, {hi}]")
+
+        if is_int:
+            i_lo = int(np.ceil(lo))
+            i_hi = int(np.floor(hi))
+            if i_lo > i_hi:
+                raise ValueError(f"Unsatisfiable integer bounds on '{col}': [{i_lo}, {i_hi}]")
+            return int(rng.integers(i_lo, i_hi + 1))
+
+        if abs(hi - lo) < 1e-9:
+            return round(lo, 2)
+        sampled = round(float(rng.uniform(lo, hi)), 2)
+        return min(max(sampled, round(lo, 2)), round(hi, 2))
+
+    @staticmethod
+    def _enforce_conditional_rules(
+        df: pd.DataFrame,
+        conditional_rules: List[Dict[str, Any]],
+        fc_map: Dict[str, Dict[str, Any]],
+        rng: np.random.Generator,
+    ) -> pd.DataFrame:
+        from app.tools.constraints import evaluate_scalar_predicate
+
+        if df.empty or not conditional_rules:
+            return df
+
+        active_rules = [
+            r for r in conditional_rules
+            if (r.get("when") and r.get("then"))
+            and all(
+                p.get("column") in df.columns
+                for p in (*(r.get("when") or []), *(r.get("then") or []))
+            )
+        ]
+        if not active_rules:
+            return df
+
+        max_passes = max(8, len(active_rules) * 3)
+        for _ in range(max_passes):
+            changed_any = False
+            for idx in df.index:
+                grouped_then: Dict[str, List[Dict[str, Any]]] = {}
+                for rule in active_rules:
+                    when_ok = all(
+                        evaluate_scalar_predicate(df.at[idx, p["column"]], p)
+                        for p in rule["when"]
+                    )
+                    if not when_ok:
+                        continue
+                    for t_pred in rule["then"]:
+                        grouped_then.setdefault(t_pred["column"], []).append(t_pred)
+
+                for target_col, preds in grouped_then.items():
+                    cur_val = df.at[idx, target_col]
+                    if all(evaluate_scalar_predicate(cur_val, p) for p in preds):
+                        continue
+                    new_val = GenerationAgent._sample_value_for_predicates(
+                        target_col,
+                        preds,
+                        fc_map.get(target_col, {}),
+                        rng,
+                        df[target_col],
+                    )
+                    df.at[idx, target_col] = new_val
+                    changed_any = True
+
+            if not changed_any:
+                break
+
+        return df
+
+    @staticmethod
     def _generate_chunked_with_validation(
         user_request: str,
         target_rows: int,
@@ -288,6 +480,7 @@ class GenerationAgent(BaseAgent):
         cross_column_rules: Optional[List[Dict[str, str]]] = None,
         paired_constraints: Optional[List[Dict[str, Any]]] = None,
         semantic_hints: Optional[Dict[str, List[str]]] = None,
+        conditional_rules: Optional[List[Dict[str, Any]]] = None,
     ) -> Tuple[Optional[pd.DataFrame], List[str], Optional[str]]:
         """Generate data in chunks with all-or-nothing validation.
 
@@ -319,6 +512,7 @@ class GenerationAgent(BaseAgent):
                 paired_constraints=paired_constraints,
                 semantic_hints=semantic_hints,
                 row_offset=global_row_offset,
+                conditional_rules=conditional_rules,
             )
 
             check = validate_synthetic_dataframe(
@@ -328,6 +522,7 @@ class GenerationAgent(BaseAgent):
                 field_constraints=field_constraints or {},
                 cross_column_rules=cross_column_rules or [],
                 paired_constraints=paired_constraints or [],
+                conditional_rules=conditional_rules or [],
             )
 
             if not check["passed"]:
@@ -352,6 +547,7 @@ class GenerationAgent(BaseAgent):
                 field_constraints=field_constraints or {},
                 cross_column_rules=cross_column_rules or [],
                 paired_constraints=paired_constraints or [],
+                conditional_rules=conditional_rules or [],
             )
             if not full_check["passed"]:
                 reason = full_check["critical_failures"][0] if full_check["critical_failures"] else "cross-chunk failure"
@@ -372,6 +568,7 @@ class GenerationAgent(BaseAgent):
         paired_constraints: Optional[List[Dict[str, Any]]] = None,
         semantic_hints: Optional[Dict[str, List[str]]] = None,
         row_offset: int = 0,
+        conditional_rules: Optional[List[Dict[str, Any]]] = None,
     ) -> pd.DataFrame:
         rng = np.random.default_rng(random_seed or 42)
         req_lower = (user_request or "").lower()
@@ -461,6 +658,18 @@ class GenerationAgent(BaseAgent):
                 data[col] = [f"user_{row_offset + i + 1}@example.com" for i in range(target_rows)]
                 continue
 
+            if fc.get("format_type") == "ipv4":
+                data[col] = GenerationAgent._sample_ipv4(rng, target_rows)
+                continue
+
+            if fc.get("format_type") == "uuid":
+                data[col] = GenerationAgent._sample_uuid(rng, target_rows)
+                continue
+
+            if fc.get("format_type") == "url":
+                data[col] = [f"https://example-{row_offset + i + 1}.com" for i in range(target_rows)]
+                continue
+
             if fc.get("date_min") and fc.get("date_max"):
                 data[col] = GenerationAgent._sample_dates(rng, fc["date_min"], fc["date_max"], target_rows)
                 continue
@@ -503,9 +712,12 @@ class GenerationAgent(BaseAgent):
                     replace = target_rows > len(full_names)
                     data[col] = rng.choice(full_names, size=target_rows, replace=replace)
 
-            # Email / Phone / Address / ZIP fallbacks
+            # Email / Phone / Address / ZIP / IP fallbacks
             elif "email" in col_l:
                 data[col] = [f"user_{row_offset + i + 1}@example.com" for i in range(target_rows)]
+
+            elif "ip_address" in col_l or col_l in ("ip", "ipv4", "client_ip", "source_ip"):
+                data[col] = GenerationAgent._sample_ipv4(rng, target_rows)
 
             elif "phone" in col_l or "mobile" in col_l or col_l == "tel":
                 vals = rng.integers(2000000000, 10000000000, size=target_rows, dtype=np.int64)
@@ -789,6 +1001,11 @@ class GenerationAgent(BaseAgent):
                 val = min(max(val, lo_b), hi_b)
                 correlated.append(int(round(val)) if is_int_amt else round(val, 2))
             df["total_amount"] = correlated
+
+        # 6. Enforce conditional & value-dependent business constraints across columns
+        cond_rules = conditional_rules or []
+        if cond_rules:
+            df = GenerationAgent._enforce_conditional_rules(df, cond_rules, fc_map, rng)
 
         return df
 

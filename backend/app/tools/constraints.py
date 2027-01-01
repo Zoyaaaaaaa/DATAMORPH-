@@ -170,12 +170,27 @@ class AmbiguousConstraintError(ValueError):
     """Raised when a constraint cannot be associated safely with one field."""
 
 
-def _column_mentions(line: str, columns: List[str]) -> list[tuple[int, int, str]]:
+def _column_aliases(col: str, include_plural: bool = False) -> List[str]:
+    base = col.lower()
+    spaced = base.replace("_", " ")
+    aliases = [base, spaced]
+    if include_plural:
+        for form in (base, spaced):
+            if form.endswith("y") and len(form) > 2 and form[-2] not in "aeiou":
+                aliases.append(form[:-1] + "ies")
+            elif not form.endswith("s"):
+                aliases.append(form + "s")
+    # Longest first to avoid prefix shadowing
+    return sorted(set(aliases), key=len, reverse=True)
+
+
+def _column_mentions(
+    line: str, columns: List[str], include_plural: bool = False
+) -> list[tuple[int, int, str]]:
     mentions: list[tuple[int, int, str]] = []
     for col in columns:
-        aliases = {col.lower(), col.lower().replace("_", " ")}
         found = []
-        for alias in aliases:
+        for alias in _column_aliases(col, include_plural=include_plural):
             match = re.search(
                 rf"(?<!\w){re.escape(alias)}(?!\w)",
                 line,
@@ -194,6 +209,110 @@ def _column_mentions(line: str, columns: List[str]) -> list[tuple[int, int, str]
             continue
         non_overlapping.append(mention)
     return non_overlapping
+
+
+_CONDITIONAL_PREFIX_RE = re.compile(
+    r"^(?:[-*•]+|\d+[.)])?\s*(?:if|when|whenever)\b", re.IGNORECASE
+)
+_FOR_CONDITIONAL_RE = re.compile(
+    r"^(?:[-*•]+|\d+[.)])?\s*for\s+[^,]{1,80},\s*.+", re.IGNORECASE
+)
+_IMPLIES_CONDITIONAL_RE = re.compile(
+    r"\b(?:implies|requires\s+that|then\s+(?:the\s+)?)\b", re.IGNORECASE
+)
+
+
+def _build_enum_value_index(
+    columns: List[str], field_constraints: Optional[Dict[str, Dict[str, Any]]]
+) -> Dict[str, List[Tuple[str, str]]]:
+    """Map lowercase enum values -> [(col, canonical_value), ...] for conditional parsing."""
+    index: Dict[str, List[Tuple[str, str]]] = {}
+    if not field_constraints:
+        return index
+    for col in columns:
+        fc = field_constraints.get(col) or {}
+        for v in fc.get("allowed_values") or []:
+            v_str = str(v).strip()
+            if v_str:
+                index.setdefault(v_str.lower(), []).append((col, v_str))
+    return index
+
+
+def _looks_like_subject_qualified_rule(
+    line: str,
+    columns: List[str],
+    enum_index: Dict[str, List[Tuple[str, str]]],
+) -> bool:
+    """Detect '<EnumVal1> [and <EnumVal2>] <target_col> must be ...' style lines."""
+    if not enum_index or not columns:
+        return False
+    stripped = re.sub(r"^(?:[-*•]+|\d+[.)])\s*", "", line).strip()
+    m_head = re.search(
+        r"\s+(?:must\s+(?:not\s+)?be|should\s+(?:not\s+)?be|cannot\s+be|can't\s+be|is\s+not|are\s+not|<=|>=|<|>|!=|==)\b",
+        stripped,
+        re.IGNORECASE,
+    )
+    if not m_head:
+        return False
+    subject = stripped[:m_head.start()].strip()
+    mentions = _column_mentions(subject, columns, include_plural=True)
+    if not mentions:
+        return False
+    target_col = mentions[-1][2]
+    prefix_part = subject[:mentions[-1][0]].strip()
+    if not prefix_part:
+        return False
+    for val_l, col_pairs in enum_index.items():
+        if any(c != target_col for c, _ in col_pairs):
+            if re.search(rf"(?<!\w){re.escape(val_l)}(?!\w)", prefix_part, re.IGNORECASE):
+                return True
+    return False
+
+
+def _is_conditional_line(
+    line: str,
+    columns: List[str],
+    enum_index: Dict[str, List[Tuple[str, str]]],
+) -> bool:
+    if _CONDITIONAL_PREFIX_RE.match(line):
+        return True
+    if _FOR_CONDITIONAL_RE.match(line) and len(_column_mentions(line, columns, include_plural=True)) >= 2:
+        return True
+    if _IMPLIES_CONDITIONAL_RE.search(line) and len(_column_mentions(line, columns, include_plural=True)) >= 2:
+        return True
+    return _looks_like_subject_qualified_rule(line, columns, enum_index)
+
+
+def _tighten_min(fc: Dict[str, Any], val: float, is_int: Optional[bool] = None) -> None:
+    new_v = int(val) if (is_int and float(val).is_integer()) else val
+    if "min" in fc:
+        if float(new_v) > float(fc["min"]):
+            fc["min"] = new_v
+    else:
+        fc["min"] = new_v
+    if is_int is False:
+        fc["is_int"] = False
+    elif "is_int" not in fc and is_int is not None:
+        fc["is_int"] = is_int
+
+
+def _tighten_max(fc: Dict[str, Any], val: float, is_int: Optional[bool] = None) -> None:
+    new_v = int(val) if (is_int and float(val).is_integer()) else val
+    if "max" in fc:
+        if float(new_v) < float(fc["max"]):
+            fc["max"] = new_v
+    else:
+        fc["max"] = new_v
+    if is_int is False:
+        fc["is_int"] = False
+    elif "is_int" not in fc and is_int is not None:
+        fc["is_int"] = is_int
+
+
+IPV4_REGEX = r"^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$"
+UUID_REGEX = r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+URL_REGEX = r"^https?://[^\s/$.?#].[^\s]*$"
+EMAIL_REGEX = r"^[^@\s]+@[^@\s]+\.[^@\s]+$"
 
 
 def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[str, Any]]:
@@ -223,11 +342,43 @@ def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[s
         if global_non_null:
             constraints[col]["non_null"] = True
 
-    for raw_line in _normalize_prompt_lines(text):
+    lines = _normalize_prompt_lines(text)
+
+    # Pre-scan enum lists so conditional rules ordered anywhere can be distinguished safely
+    pre_enums: Dict[str, Dict[str, Any]] = {}
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or _CONDITIONAL_PREFIX_RE.match(line):
+            continue
+        m_b = re.match(
+            r"^(?:[-*•]+|\d+[.)])\s*`?([a-zA-Z][a-zA-Z0-9_ ]{1,35}?)`?\s*[:\-–]",
+            line,
+        )
+        if m_b:
+            b_clean = _clean_col_name(m_b.group(1))
+            b_cols = [c for c in known_cols if c.lower() == b_clean]
+            if b_cols:
+                m_e = re.search(
+                    r"(?:must\s+be\s+one\s+of|one\s+of|allowed\s+values(?:\s+are)?|valid\s+values(?:\s+are)?)\s*[:=]?\s*([^\n.;]+)",
+                    line,
+                    re.IGNORECASE,
+                )
+                if m_e:
+                    parts = re.split(r"\s*,\s*(?:\bor\b\s+)?|\s+\bor\b\s+", m_e.group(1).strip())
+                    vals = [p.strip().strip("\"'`") for p in parts if p.strip().strip("\"'`")]
+                    if len(vals) >= 2 and all(len(v) <= 35 for v in vals):
+                        pre_enums[b_cols[0]] = {"allowed_values": vals}
+    enum_index = _build_enum_value_index(known_cols, pre_enums)
+
+    for raw_line in lines:
         line = raw_line.strip()
         if not line:
             continue
         line_lower = line.lower()
+
+        # Skip conditional rules; they are handled by extract_conditional_rules()
+        if _is_conditional_line(line, known_cols, enum_index):
+            continue
 
         # If bullet starts with "- col_name: ...", bind constraints specifically to that column.
         m_bullet_col = re.match(
@@ -280,15 +431,31 @@ def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[s
         ):
             continue
 
+        # Shared multi-column predicate flags (e.g. "transaction_id and customer_id must be unique")
+        shared_unique = False
+        shared_non_null = False
+        if len(matched_cols) > 1:
+            tail_segment = line[mentions[-1][1]:].lower()
+            if "unique" in tail_segment or "no duplicate" in tail_segment:
+                shared_unique = True
+            if any(k in tail_segment for k in ("not null", "no null", "non-null", "required")):
+                shared_non_null = True
+
         for col in matched_cols:
             fc = constraints.setdefault(col, {})
             constraint_line = field_segments.get(col, line) if len(matched_cols) > 1 else line
             constraint_line_lower = constraint_line.lower()
             col_pat = r"[ _]+".join(re.escape(part) for part in col.lower().split("_"))
 
-            if "unique" in constraint_line_lower or "no duplicate" in constraint_line_lower:
+            if shared_unique or "unique" in constraint_line_lower or "no duplicate" in constraint_line_lower:
                 fc["unique"] = True
-            if "not null" in constraint_line_lower or "no null" in constraint_line_lower or "non-null" in constraint_line_lower or "required" in constraint_line_lower:
+            if (
+                shared_non_null
+                or "not null" in constraint_line_lower
+                or "no null" in constraint_line_lower
+                or "non-null" in constraint_line_lower
+                or "required" in constraint_line_lower
+            ):
                 fc["non_null"] = True
 
             # 1. ID format example e.g. "format EMP001, EMP002" or "format: PAT001, PAT002"
@@ -323,7 +490,7 @@ def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[s
                         fc["unique"] = True
                         fc["_explicit_id_format"] = True
 
-            # 2. Allowed categorical values
+            # 2. Allowed categorical values (multi-value OR explicit constant like "Must be USD")
             m_enum = re.search(
                 r"(?:must\s+be\s+one\s+of|one\s+of|allowed\s+values(?:\s+are)?|valid\s+values(?:\s+are)?)\s*[:=]?\s*([^\n.;]+)",
                 constraint_line,
@@ -347,6 +514,24 @@ def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[s
                 vals = [p.strip().strip("\"'`") for p in parts if p.strip().strip("\"'`")]
                 if len(vals) >= 2 and all(len(v) <= 35 for v in vals) and not any("->" in v or "etc" in v.lower() for v in vals):
                     fc["allowed_values"] = vals
+                    enum_index = _build_enum_value_index(known_cols, constraints)
+            elif not fc.get("allowed_values"):
+                m_const = re.search(
+                    r"\b(?:must\s+be|always|fixed\s+to|equals?)\s*[:=]?\s*([A-Za-z0-9_.\-]{1,35})\s*$",
+                    constraint_line.rstrip("."),
+                    re.IGNORECASE,
+                )
+                if m_const:
+                    const_val = m_const.group(1).strip().strip("\"'`")
+                    non_const_keywords = {
+                        "unique", "positive", "negative", "non-negative", "nonnegative",
+                        "valid", "required", "null", "non-null", "real", "realistic",
+                        "a", "an", "the", "one", "in", "between", "from", "after",
+                        "before", "greater", "less", "at", "within", "same", "different",
+                        "true", "false",
+                    }
+                    if const_val and const_val.lower() not in non_const_keywords and not re.match(r"^(?:19|20)\d{2}$", const_val):
+                        fc["allowed_values"] = [const_val]
 
             # 2b. Exact N-digit format e.g. "10-digit phone number", "must be exactly 10 digits", "5-digit ZIP code"
             # Skip if we already have an explicit ID format (e.g., "ORD001" format)
@@ -379,15 +564,24 @@ def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[s
                     else:
                         fc["pattern"] = rf"^[A-Za-z]{{{n_alpha}}}$"
 
-            # 2d. Email format hint e.g. "Valid email format" / "contain @ and . characters"
+            # 2d. Structured string format hints (email, ipv4, uuid, url)
             if (
-                ("email" in col.lower() and ("valid email" in constraint_line_lower or "email format" in constraint_line_lower or "@" in constraint_line_lower))
+                ("email" in col.lower() and ("valid email" in constraint_line_lower or "email address" in constraint_line_lower or "email format" in constraint_line_lower or "@" in constraint_line_lower))
                 or ("contain @" in constraint_line_lower and "." in constraint_line_lower)
             ):
                 fc["format_type"] = "email"
-                fc["pattern"] = r"^[^@\s]+@[^@\s]+\.[^@\s]+$"
+                fc["pattern"] = EMAIL_REGEX
+            elif "ipv4" in constraint_line_lower or ("ip_address" in col.lower() and ("ip" in constraint_line_lower or "xxx.xxx" in constraint_line_lower)):
+                fc["format_type"] = "ipv4"
+                fc["pattern"] = IPV4_REGEX
+            elif "uuid" in constraint_line_lower:
+                fc["format_type"] = "uuid"
+                fc["pattern"] = UUID_REGEX
+            elif "valid url" in constraint_line_lower or "url format" in constraint_line_lower:
+                fc["format_type"] = "url"
+                fc["pattern"] = URL_REGEX
 
-            # 3. Date range e.g. "between 2026-09-01 and 2026-12-31"
+            # 3. Date range e.g. "between 2026-09-01 and 2026-12-31" or "must be in 2024"
             m_date = re.search(
                 r"(?:between|from)\s+(\d{4}-\d{2}-\d{2})\s+(?:and|to|-)\s+(\d{4}-\d{2}-\d{2})",
                 constraint_line,
@@ -397,6 +591,16 @@ def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[s
                 if re.search(rf"\b{col_pat}\b", constraint_line_lower):
                     fc["date_min"] = m_date.group(1)
                     fc["date_max"] = m_date.group(2)
+                continue
+
+            m_year = re.search(r"\b(?:must\s+be\s+)?in\s+(?:the\s+year\s+)?((?:19|20)\d{2})\b", constraint_line_lower)
+            if m_year and ("date" in col.lower() or "time" in col.lower() or "date_min" in fc or "date_max" in fc):
+                yr = m_year.group(1)
+                y_min, y_max = f"{yr}-01-01", f"{yr}-12-31"
+                if "date_min" not in fc or y_min > fc["date_min"]:
+                    fc["date_min"] = y_min
+                if "date_max" not in fc or y_max < fc["date_max"]:
+                    fc["date_max"] = y_max
                 continue
 
             # 4. Numeric range e.g. "between 1 and 6" or "between 2000 and 100000"
@@ -419,6 +623,21 @@ def extract_field_constraints(text: str, columns: List[str]) -> Dict[str, Dict[s
                     fc["min"] = int(lo) if is_int else lo
                     fc["max"] = int(hi) if is_int else hi
                     fc["is_int"] = is_int
+            elif re.search(rf"\b{col_pat}\b", constraint_line_lower):
+                # Unary numeric bounds (only when column has no conflicting range syntax)
+                if re.search(r"\b(?:must\s+be\s+)?positive\b", constraint_line_lower):
+                    if "min" not in fc or float(fc["min"]) <= 0:
+                        _tighten_min(fc, 1 if fc.get("is_int") is True else 0.01)
+                elif re.search(r"\bnon[-\s]?negative\b", constraint_line_lower):
+                    _tighten_min(fc, 0, is_int=fc.get("is_int"))
+                m_ge = re.search(r"(?:>=|at\s+least|minimum\s+(?:of\s+)?|no\s+less\s+than)\s*([\d,]+(?:\.\d+)?)", line_no_dates, re.IGNORECASE)
+                if m_ge:
+                    v_s = m_ge.group(1)
+                    _tighten_min(fc, _parse_num(v_s), is_int=_is_int_token(v_s))
+                m_le = re.search(r"(?:<=|at\s+most|maximum\s+(?:of\s+)?|no\s+more\s+than|up\s+to)\s*([\d,]+(?:\.\d+)?)", line_no_dates, re.IGNORECASE)
+                if m_le:
+                    v_s = m_le.group(1)
+                    _tighten_max(fc, _parse_num(v_s), is_int=_is_int_token(v_s))
 
     if global_no_dup_id:
         for col in known_cols:
@@ -547,6 +766,377 @@ def extract_paired_dependencies(text: str, columns: List[str]) -> List[Dict[str,
     return list(deps.values())
 
 
+def _canonicalize_enum_rhs(raw_rhs: str, allowed_values: Optional[List[str]]) -> List[str]:
+    """Parse one or more categorical values from RHS text, preserving canonical casing."""
+    cleaned = raw_rhs.strip().rstrip(".;")
+    cleaned = re.sub(r"^(?:one\s+of|either|any\s+of)\s*[:=]?\s*", "", cleaned, flags=re.IGNORECASE).strip()
+    if not cleaned:
+        return []
+
+    allowed_lookup = {str(v).strip().lower(): str(v).strip() for v in (allowed_values or [])}
+
+    # First check if the entire unsplit string is an exact allowed value
+    if cleaned.strip("\"'`").lower() in allowed_lookup:
+        return [allowed_lookup[cleaned.strip("\"'`").lower()]]
+
+    # Split on commas and 'or' first
+    parts = re.split(r"\s*,\s*(?:(?:or|and)\s+)?|\s+\bor\b\s+", cleaned, flags=re.IGNORECASE)
+    raw_items: List[str] = []
+    for p in parts:
+        token = p.strip().strip("\"'`")
+        if not token:
+            continue
+        if token.lower() in allowed_lookup:
+            raw_items.append(allowed_lookup[token.lower()])
+            continue
+        # Only split on 'and' if pieces match known allowed values or no enum table exists
+        if re.search(r"\s+\band\b\s+", token, re.IGNORECASE):
+            sub_parts = [s.strip().strip("\"'`") for s in re.split(r"\s+\band\b\s+", token, flags=re.IGNORECASE) if s.strip()]
+            if not allowed_lookup or all(s.lower() in allowed_lookup for s in sub_parts):
+                for s in sub_parts:
+                    raw_items.append(allowed_lookup.get(s.lower(), s))
+                continue
+        raw_items.append(allowed_lookup.get(token.lower(), token))
+
+    # Deduplicate preserving order
+    deduped: List[str] = []
+    for item in raw_items:
+        if item and item not in deduped:
+            deduped.append(item)
+    return deduped
+
+
+def _parse_single_predicate(
+    clause: str,
+    columns: List[str],
+    fc_map: Dict[str, Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Parse one single-column predicate like 'amount > 10000.00' or 'status must be Refunded'."""
+    text = re.sub(r"^(?:[-*•]+|\d+[.)])\s*", "", clause).strip().rstrip(".;")
+    if not text:
+        return None
+    mentions = _column_mentions(text, columns, include_plural=True)
+    if not mentions:
+        return None
+
+    col = mentions[0][2]
+    rhs_full = text[mentions[0][1]:].strip()
+    if not rhs_full:
+        return None
+    fc = fc_map.get(col) or {}
+    allowed_values = fc.get("allowed_values")
+
+    # 1. Date range: between YYYY-MM-DD and YYYY-MM-DD
+    m_date = re.search(
+        r"(?:must\s+be\s+|should\s+be\s+)?(?:between|from)\s+(\d{4}-\d{2}-\d{2})\s+(?:and|to|-)\s+(\d{4}-\d{2}-\d{2})",
+        rhs_full,
+        re.IGNORECASE,
+    )
+    if m_date:
+        return {"column": col, "op": "date_between", "value": [m_date.group(1), m_date.group(2)]}
+
+    # 2. Numeric range: between X and Y
+    rhs_no_dates = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", "", rhs_full)
+    m_num_range = re.search(
+        r"(?:must\s+be\s+|should\s+be\s+)?(?:between|from)\s+([\d,]+(?:\.\d+)?)\s+(?:and|to|-)\s+([\d,]+(?:\.\d+)?)",
+        rhs_no_dates,
+        re.IGNORECASE,
+    )
+    if not m_num_range:
+        m_num_range = re.search(
+            r"\b(\d[\d,]*(?:\.\d+)?)\s*[-–]\s*(\d[\d,]*(?:\.\d+)?)\b",
+            rhs_no_dates,
+        )
+    if m_num_range:
+        lo_s, hi_s = m_num_range.group(1), m_num_range.group(2)
+        lo, hi = _parse_num(lo_s), _parse_num(hi_s)
+        is_int = _is_int_token(lo_s) and _is_int_token(hi_s)
+        return {
+            "column": col,
+            "op": "between",
+            "value": [int(lo) if is_int else lo, int(hi) if is_int else hi],
+        }
+
+    # 3. Numeric inequalities (<=, >=, <, >)
+    ineq_patterns = [
+        (r"(?:<=|less\s+than\s+or\s+equal\s+to|at\s+most|no\s+more\s+than)", "<="),
+        (r"(?:>=|greater\s+than\s+or\s+equal\s+to|at\s+least|no\s+less\s+than)", ">="),
+        (r"(?:<|strictly\s+less\s+than|less\s+than|below|under)", "<"),
+        (r"(?:>|strictly\s+greater\s+than|greater\s+than|more\s+than|above|over|exceeds?)", ">"),
+    ]
+    for pat, op in ineq_patterns:
+        m_ineq = re.search(
+            rf"(?:must\s+be\s+|should\s+be\s+|is\s+|are\s+)?{pat}\s*([\d,]+(?:\.\d+)?)\b",
+            rhs_no_dates,
+            re.IGNORECASE,
+        )
+        if m_ineq:
+            num_s = m_ineq.group(1)
+            val_n = _parse_num(num_s)
+            return {
+                "column": col,
+                "op": op,
+                "value": int(val_n) if _is_int_token(num_s) and fc.get("is_int", True) else val_n,
+            }
+
+    # 4. Negation (!= / not_in)
+    m_neg = re.match(
+        r"^(?:cannot\s+be|can\s*not\s+be|can't\s+be|must\s+not\s+be|should\s+not\s+be|is\s+not|are\s+not|!=|<>|not\s+in)\s+(.+)$",
+        rhs_full,
+        re.IGNORECASE,
+    )
+    if m_neg:
+        vals = _canonicalize_enum_rhs(m_neg.group(1), allowed_values)
+        if vals:
+            if len(vals) == 1:
+                v0: Any = vals[0]
+                if not allowed_values and re.match(r"^-?\d[\d,]*(?:\.\d+)?$", str(v0)):
+                    v0 = int(_parse_num(str(v0))) if _is_int_token(str(v0)) else _parse_num(str(v0))
+                return {"column": col, "op": "!=", "value": v0}
+            return {"column": col, "op": "not_in", "value": vals}
+
+    # 5. Positive equality / membership (== / in)
+    m_pos = re.match(
+        r"^(?:must\s+be|should\s+be|is|are|equals?|==|=|in)\s+(.+)$",
+        rhs_full,
+        re.IGNORECASE,
+    )
+    if m_pos:
+        vals = _canonicalize_enum_rhs(m_pos.group(1), allowed_values)
+        if vals:
+            if len(vals) == 1:
+                v0 = vals[0]
+                if not allowed_values and re.match(r"^-?\d[\d,]*(?:\.\d+)?$", str(v0)):
+                    v0 = int(_parse_num(str(v0))) if _is_int_token(str(v0)) else _parse_num(str(v0))
+                return {"column": col, "op": "==", "value": v0}
+            return {"column": col, "op": "in", "value": vals}
+
+    return None
+
+
+def _split_compound_predicates(
+    clause_text: str,
+    columns: List[str],
+    fc_map: Dict[str, Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Split 'colA is X and colB > Y' into separate predicates without splitting value lists."""
+    col_union = "|".join(re.escape(alias) for c in columns for alias in _column_aliases(c, include_plural=True))
+    if not col_union:
+        return []
+    split_re = re.compile(
+        rf"\s+(?:and|&&)\s+(?=(?:the\s+)?`?(?:{col_union})`?\s*(?:must|should|cannot|can't|is|are|==|!=|<=|>=|<|>|=|between|not\s+in|\bin\b))",
+        re.IGNORECASE,
+    )
+    parts = split_re.split(clause_text)
+    preds: List[Dict[str, Any]] = []
+    for part in parts:
+        parsed = _parse_single_predicate(part, columns, fc_map)
+        if parsed:
+            preds.append(parsed)
+    return preds
+
+
+def _extract_prefix_enum_condition(
+    prefix_text: str,
+    target_col: str,
+    enum_index: Dict[str, List[Tuple[str, str]]],
+) -> Optional[Dict[str, Any]]:
+    """Match 'Withdrawal and Refund' -> {'column': 'transaction_type', 'op': 'in', 'value': [...]}."""
+    matches: List[Tuple[int, str, str]] = []
+    for val_l, col_pairs in enum_index.items():
+        cand = [(c, canon) for c, canon in col_pairs if c != target_col]
+        if len(cand) != 1:
+            continue
+        qual_col, canon = cand[0]
+        for m in re.finditer(rf"(?<!\w){re.escape(val_l)}(?!\w)", prefix_text, re.IGNORECASE):
+            matches.append((m.start(), qual_col, canon))
+    if not matches:
+        return None
+    matches.sort(key=lambda x: x[0])
+    qual_cols = {m[1] for m in matches}
+    if len(qual_cols) != 1:
+        return None
+    qual_col = matches[0][1]
+    vals: List[str] = []
+    for _, _, canon in matches:
+        if canon not in vals:
+            vals.append(canon)
+    if len(vals) == 1:
+        return {"column": qual_col, "op": "==", "value": vals[0]}
+    return {"column": qual_col, "op": "in", "value": vals}
+
+
+def extract_conditional_rules(
+    text: str,
+    columns: List[str],
+    field_constraints: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """Extract conditional / value-dependent cross-column rules from natural language.
+
+    Handles patterns across arbitrary domains, including:
+    - 'If <colA> is <val>, <colB> must be <val2>'
+    - 'If <colA> is <val>, <colB> cannot be <val2>'
+    - 'If <colA> > 10000, <colB> must be <val1> or <val2>'
+    - '<EnumVal1> and <EnumVal2> <colB> must be <= 10000'
+    - 'For <EnumVal>, <colB> must be ...'
+    """
+    if not text or not columns:
+        return []
+
+    fc_map = field_constraints or {}
+    enum_index = _build_enum_value_index(columns, fc_map)
+    rules: List[Dict[str, Any]] = []
+
+    for raw_line in _normalize_prompt_lines(text):
+        line = re.sub(r"^(?:[-*•]+|\d+[.)])\s*", "", raw_line.strip()).strip()
+        if not line:
+            continue
+
+        when_preds: List[Dict[str, Any]] = []
+        then_preds: List[Dict[str, Any]] = []
+
+        # Pattern 1: If / When / Whenever <when>, [then] <then>
+        m_if = re.match(r"^(?:if|when|whenever)\s+(.+)$", line, re.IGNORECASE)
+        if m_if:
+            body = m_if.group(1).strip()
+            split_done = False
+            m_then = re.search(r"\s*,?\s*\bthen\b\s+", body, re.IGNORECASE)
+            if m_then:
+                w_str = body[:m_then.start()].strip()
+                t_str = body[m_then.end():].strip()
+                when_preds = _split_compound_predicates(w_str, columns, fc_map)
+                then_preds = _split_compound_predicates(t_str, columns, fc_map)
+                split_done = bool(when_preds and then_preds)
+            if not split_done:
+                for m_comma in re.finditer(r",\s*", body):
+                    w_cand = body[:m_comma.start()].strip()
+                    t_cand = body[m_comma.end():].strip()
+                    w_p = _split_compound_predicates(w_cand, columns, fc_map)
+                    t_p = _split_compound_predicates(t_cand, columns, fc_map)
+                    if w_p and t_p:
+                        when_preds, then_preds = w_p, t_p
+                        split_done = True
+                        break
+
+        # Pattern 2: For <condition_or_enum>, <then>
+        elif re.match(r"^for\s+[^,]{1,80},\s*.+$", line, re.IGNORECASE):
+            m_for = re.match(r"^for\s+([^,]{1,80}),\s*(.+)$", line, re.IGNORECASE)
+            if m_for:
+                w_cand, t_cand = m_for.group(1).strip(), m_for.group(2).strip()
+                then_preds = _split_compound_predicates(t_cand, columns, fc_map)
+                when_preds = _split_compound_predicates(w_cand, columns, fc_map)
+                if not when_preds and then_preds:
+                    target_c = then_preds[0]["column"]
+                    cond = _extract_prefix_enum_condition(w_cand, target_c, enum_index)
+                    if cond:
+                        when_preds = [cond]
+
+        # Pattern 3: Subject-qualified enum rule ("Withdrawal and Refund amounts must be <= 10000.00")
+        elif _looks_like_subject_qualified_rule(line, columns, enum_index):
+            m_verb = re.search(
+                r"\s+(?:must\s+(?:not\s+)?be|should\s+(?:not\s+)?be|cannot\s+be|can't\s+be|is\s+not|are\s+not|<=|>=|<|>|!=|==)\b",
+                line,
+                re.IGNORECASE,
+            )
+            if m_verb:
+                subject = line[:m_verb.start()].strip()
+                mentions = _column_mentions(subject, columns, include_plural=True)
+                if mentions:
+                    target_col = mentions[-1][2]
+                    prefix_part = subject[:mentions[-1][0]].strip()
+                    cond = _extract_prefix_enum_condition(prefix_part, target_col, enum_index)
+                    then_clause = line[mentions[-1][0]:].strip()
+                    parsed_then = _parse_single_predicate(then_clause, columns, fc_map)
+                    if cond and parsed_then:
+                        when_preds = [cond]
+                        then_preds = [parsed_then]
+
+        if when_preds and then_preds:
+            rule_obj = {"when": when_preds, "then": then_preds, "source": "prompt"}
+            if rule_obj not in rules:
+                rules.append(rule_obj)
+
+    return rules
+
+
+def evaluate_scalar_predicate(value: Any, predicate: Dict[str, Any]) -> bool:
+    """Evaluate a single-column predicate against one scalar value."""
+    op = predicate.get("op")
+    target = predicate.get("value")
+    if value is None or (isinstance(value, float) and np.isnan(value)) or pd.isna(value):
+        return False
+
+    if op in ("==", "!=", "in", "not_in"):
+        if isinstance(target, (int, float)) and not isinstance(target, bool):
+            try:
+                num_v = float(value)
+                return (num_v == float(target)) if op == "==" else (num_v != float(target))
+            except (TypeError, ValueError):
+                pass
+        val_s = _format_cell_for_pattern(value).strip()
+        if op == "==":
+            return val_s == str(target).strip()
+        if op == "!=":
+            return val_s != str(target).strip()
+        allowed_set = {str(x).strip() for x in (target or [])}
+        if op == "in":
+            return val_s in allowed_set
+        return val_s not in allowed_set
+
+    if op == "date_between":
+        if not isinstance(target, (list, tuple)) or len(target) != 2:
+            return True
+        dt = pd.to_datetime(value, errors="coerce")
+        if pd.isna(dt):
+            return False
+        d_lo = pd.to_datetime(target[0])
+        d_hi = pd.to_datetime(target[1])
+        return bool(d_lo <= dt <= d_hi)
+
+    try:
+        num_v = float(value)
+    except (TypeError, ValueError):
+        return False
+
+    if op == "between":
+        if not isinstance(target, (list, tuple)) or len(target) != 2:
+            return True
+        return float(target[0]) <= num_v <= float(target[1])
+
+    t_num = float(target)
+    if op == "<=":
+        return num_v <= t_num
+    if op == "<":
+        return num_v < t_num
+    if op == ">=":
+        return num_v >= t_num
+    if op == ">":
+        return num_v > t_num
+    return True
+
+
+def _evaluate_predicate_mask(df: pd.DataFrame, predicates: List[Dict[str, Any]]) -> pd.Series:
+    """Evaluate a conjunction of single-column predicates across all DataFrame rows."""
+    mask = pd.Series(True, index=df.index)
+    for pred in predicates:
+        col = pred.get("column")
+        if not col or col not in df.columns:
+            return pd.Series(False, index=df.index)
+        col_mask = df[col].apply(lambda v: evaluate_scalar_predicate(v, pred))
+        mask = mask & col_mask
+    return mask
+
+
+def _format_rule_summary(rule: Dict[str, Any]) -> str:
+    w_str = " AND ".join(
+        f"{p.get('column')} {p.get('op')} {p.get('value')}" for p in (rule.get("when") or [])
+    )
+    t_str = " AND ".join(
+        f"{p.get('column')} {p.get('op')} {p.get('value')}" for p in (rule.get("then") or [])
+    )
+    return f"IF ({w_str}) THEN ({t_str})"
+
+
 def _format_cell_for_pattern(v: Any) -> str:
     """Convert value to string for pattern matching, preserving date formats."""
     if isinstance(v, float) and v.is_integer():
@@ -566,6 +1156,7 @@ def validate_synthetic_dataframe(
     field_constraints: Dict[str, Dict[str, Any]],
     cross_column_rules: Optional[List[Dict[str, str]]] = None,
     paired_constraints: Optional[List[Dict[str, Any]]] = None,
+    conditional_rules: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Deterministically validate generated synthetic DataFrame against all requirements.
 
@@ -775,6 +1366,44 @@ def validate_synthetic_dataframe(
             failures.append(
                 f"Paired value mismatch ({k_col} -> {v_col}) on {len(mismatches)} row(s), "
                 f"e.g. row {r_idx}: '{kv}' mapped to '{vv}' instead of '{exp_v}'."
+            )
+
+    # 6. Conditional / value-dependent cross-column rules (IF <when> THEN <then>)
+    for rule in (conditional_rules or []):
+        when_preds = rule.get("when") or []
+        then_preds = rule.get("then") or []
+        if not when_preds or not then_preds:
+            continue
+        needed_cols = {p.get("column") for p in (*when_preds, *then_preds) if p.get("column")}
+        if not needed_cols.issubset(df.columns):
+            continue
+
+        when_mask = _evaluate_predicate_mask(df, when_preds)
+        matched_count = int(when_mask.sum())
+        if matched_count == 0:
+            checks.append({
+                "check": f"conditional:{_format_rule_summary(rule)}",
+                "matched_rows": 0,
+                "passed": True,
+            })
+            continue
+
+        then_mask = _evaluate_predicate_mask(df, then_preds)
+        violated_mask = when_mask & (~then_mask)
+        bad_indices = [_to_python_type(i) for i in df.index[violated_mask].tolist()]
+        ok = len(bad_indices) == 0
+        rule_desc = _format_rule_summary(rule)
+        checks.append({
+            "check": f"conditional:{rule_desc}",
+            "matched_rows": matched_count,
+            "passed": ok,
+        })
+        if not ok:
+            sample_idx = bad_indices[0]
+            sample_vals = {c: _to_python_type(df.loc[sample_idx, c]) for c in sorted(needed_cols)}
+            failures.append(
+                f"Conditional rule violation [{rule_desc}] on {len(bad_indices)}/{matched_count} matching row(s), "
+                f"e.g. row {sample_idx}: {sample_vals}."
             )
 
     total = len(checks)

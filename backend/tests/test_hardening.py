@@ -26,9 +26,11 @@ from app.graph.state import (
 )
 from app.tools.constraints import (
     AmbiguousConstraintError,
+    extract_conditional_rules,
     extract_explicit_columns,
     extract_field_constraints,
     extract_target_rows,
+    validate_synthetic_dataframe,
 )
 
 
@@ -348,3 +350,196 @@ def test_flattened_single_line_bullet_prompt_parses_cleanly():
     assert req_state.requirement is not None
     assert req_state.requirement.target_rows == 20
     assert req_state.requirement.required_columns == cols
+
+
+def test_conditional_rules_enforced_and_validated_across_domains(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "SYNTHETIC_DATA_DIR", tmp_path / "synth")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "")
+
+    # 1. Fintech multi-rule prompt (exact scenario from bug report)
+    fintech_prompt = """Generate 50 customer transaction records for a fintech platform.
+
+Each record must contain:
+- transaction_id: Unique identifier (format: TXN001, TXN002, etc.)
+- customer_id: Unique identifier (format: CUST001, CUST002, etc.)
+- customer_name: Customer name
+- account_type: One of Checking, Savings, Credit Card, Investment
+- transaction_type: One of Purchase, Withdrawal, Deposit, Transfer, Refund
+- amount: Between 10.00 and 50000.00
+- currency: Must be USD
+- transaction_date: Between 2024-01-01 and 2024-12-31
+- merchant_category: One of Retail, Food, Travel, Entertainment, Utilities, Healthcare
+- merchant_name: Merchant name
+- status: One of Completed, Pending, Failed, Refunded
+- fraud_score: Between 0.0 and 1.0
+- ip_address: Valid IPv4 address format
+
+Business constraints:
+- transaction_id and customer_id must be unique
+- Withdrawal and Refund amounts must be <= 10000.00
+- Purchase amounts must be <= 5000.00
+- Deposit amounts must be between 100.00 and 50000.00
+- transaction_date must be in 2024
+- fraud_score must be between 0.0 and 1.0
+- If transaction_type is Refund, status must be Refunded
+- If transaction_type is Withdrawal, account_type cannot be Investment
+- If amount > 10000.00, account_type must be Credit Card or Investment
+- ip_address must be valid IPv4 format (xxx.xxx.xxx.xxx)
+- No null values
+- Generate exactly 50 records"""
+
+    cols, is_strict = extract_explicit_columns(fintech_prompt)
+    assert is_strict is True
+    fc = extract_field_constraints(fintech_prompt, cols)
+    cond = extract_conditional_rules(fintech_prompt, cols, fc)
+    assert len(cond) == 6
+    assert fc["currency"]["allowed_values"] == ["USD"]
+    assert fc["ip_address"]["format_type"] == "ipv4"
+
+    df, _, err = GenerationAgent._generate_chunked_with_validation(
+        user_request=fintech_prompt,
+        target_rows=50,
+        random_seed=42,
+        columns=cols,
+        field_constraints=fc,
+        conditional_rules=cond,
+    )
+    assert err is None
+    assert df is not None
+    assert len(df) == 50
+
+    for rec in df.to_dict(orient="records"):
+        if rec["transaction_type"] in ("Withdrawal", "Refund"):
+            assert rec["amount"] <= 10000.0
+        if rec["transaction_type"] == "Purchase":
+            assert rec["amount"] <= 5000.0
+        if rec["transaction_type"] == "Deposit":
+            assert 100.0 <= rec["amount"] <= 50000.0
+        if rec["transaction_type"] == "Refund":
+            assert rec["status"] == "Refunded"
+        if rec["transaction_type"] == "Withdrawal":
+            assert rec["account_type"] != "Investment"
+        if rec["amount"] > 10000.0:
+            assert rec["account_type"] in ("Credit Card", "Investment")
+
+    # Validator catches deliberately introduced violations
+    bad_df = df.copy()
+    bad_df.loc[0, "transaction_type"] = "Refund"
+    bad_df.loc[0, "status"] = "Pending"
+    bad_df.loc[0, "amount"] = 25000.0
+    bad_df.loc[1, "transaction_type"] = "Withdrawal"
+    bad_df.loc[1, "account_type"] = "Investment"
+    report = validate_synthetic_dataframe(
+        bad_df,
+        target_rows=50,
+        required_columns=cols,
+        field_constraints=fc,
+        conditional_rules=cond,
+    )
+    assert report["passed"] is False
+    assert any("Conditional rule violation" in f for f in report["critical_failures"])
+
+    # 2. Unseen domain (insurance / support SLA) conditional constraints
+    sla_prompt = """Generate 30 support tickets.
+Each record must contain:
+- ticket_id: Unique identifier (format: TKT001, TKT002)
+- plan_tier: One of Free, Pro, Enterprise
+- priority: One of Low, Normal, Urgent
+- age: Between 10 and 80
+- guardian_consent: One of Yes, No
+- sla_hours: Between 1 and 72
+- discount_pct: Between 0 and 40
+
+Business constraints:
+- When age < 18, guardian_consent must be Yes
+- For Urgent priority, sla_hours must be between 1 and 4
+- If plan_tier is Free and priority is Low, discount_pct must be <= 5
+- If plan_tier is Enterprise, sla_hours must be <= 8"""
+
+    s_cols, _ = extract_explicit_columns(sla_prompt)
+    s_fc = extract_field_constraints(sla_prompt, s_cols)
+    s_cond = extract_conditional_rules(sla_prompt, s_cols, s_fc)
+    assert len(s_cond) == 4
+    s_df, _, s_err = GenerationAgent._generate_chunked_with_validation(
+        user_request=sla_prompt,
+        target_rows=30,
+        random_seed=7,
+        columns=s_cols,
+        field_constraints=s_fc,
+        conditional_rules=s_cond,
+    )
+    assert s_err is None
+    assert s_df is not None
+    for rec in s_df.to_dict(orient="records"):
+        if rec["age"] < 18:
+            assert rec["guardian_consent"] == "Yes"
+        if rec["priority"] == "Urgent":
+            assert 1 <= rec["sla_hours"] <= 4
+        if rec["plan_tier"] == "Free" and rec["priority"] == "Low":
+            assert rec["discount_pct"] <= 5
+        if rec["plan_tier"] == "Enterprise":
+            assert rec["sla_hours"] <= 8
+
+
+def test_conditional_rule_contradiction_rejected():
+    with pytest.raises(ValueError):
+        GenerationRequirement(
+            field_constraints={"status": {"allowed_values": ["Active", "Closed"]}},
+            conditional_rules=[
+                {
+                    "when": [{"column": "tier", "op": "==", "value": "Gold"}],
+                    "then": [{"column": "status", "op": "==", "value": "Pending"}],
+                }
+            ],
+        )
+
+
+def test_validation_api_reports_conditional_violations(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "API_ACCESS_TOKEN", "test-secret")
+    monkeypatch.setattr(settings, "UPLOAD_DIR", tmp_path / "uploads")
+    monkeypatch.setattr(settings, "MAX_INPUT_ROWS", 1000)
+    monkeypatch.setattr(settings, "MAX_INPUT_COLUMNS", 50)
+    monkeypatch.setattr(settings, "MAX_UPLOAD_BYTES", 1_000_000)
+    datasets._datasets.clear()
+    sessions._sessions.clear()
+
+    api = FastAPI()
+    api.include_router(sessions_router)
+    api.include_router(datasets.router)
+    api.include_router(validation_router)
+    client = TestClient(api)
+    headers = {"Authorization": "Bearer test-secret"}
+
+    session = client.post("/sessions", headers=headers, json={"title": "val"}).json()
+    csv_bytes = b"transaction_id,transaction_type,account_type,amount,status\nTXN001,Refund,Savings,15000,Pending\nTXN002,Withdrawal,Investment,500,Completed\n"
+    upload = client.post(
+        "/datasets/upload",
+        headers=headers,
+        data={"session_id": session["id"]},
+        files={"file": ("txns.csv", csv_bytes, "text/csv")},
+    ).json()
+
+    resp = client.post(
+        "/validation/start",
+        headers=headers,
+        json={
+            "dataset_id": upload["dataset_id"],
+            "constraints": {
+                "conditional_rules": [
+                    {
+                        "when": [{"column": "transaction_type", "op": "==", "value": "Refund"}],
+                        "then": [{"column": "status", "op": "==", "value": "Refunded"}],
+                    },
+                    {
+                        "when": [{"column": "transaction_type", "op": "==", "value": "Withdrawal"}],
+                        "then": [{"column": "account_type", "op": "!=", "value": "Investment"}],
+                    },
+                ]
+            },
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["decision"] == "REJECT"
+    assert body["invalid_records"] == 2
+    assert any(v["violation_type"] == "conditional_rule_violation" for v in body["violations"])
