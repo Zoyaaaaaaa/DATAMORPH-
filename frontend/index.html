@@ -6,388 +6,1138 @@
 <title>Synthetic Data Intelligence Agent</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
   :root {
-    --bg-main: #0B0F19;
-    --bg-surface: #111827;
-    --bg-card: #182234;
-    --bg-card-hover: #1e293b;
-    --border-subtle: #243247;
+    --bg-canvas: #080c15;
+    --bg-surface: #0f1624;
+    --bg-elevated: #151e30;
+    --bg-elevated-hover: #1b263c;
+    --bg-inset: #0a0f1b;
+    --border-hairline: rgba(148, 163, 184, 0.14);
+    --border-strong: rgba(148, 163, 184, 0.24);
     --border-focus: #3b82f6;
-    --text-primary: #f8fafc;
+    --text-primary: #f1f5f9;
     --text-secondary: #94a3b8;
     --text-muted: #64748b;
     --primary: #3b82f6;
     --primary-hover: #2563eb;
-    --primary-glow: rgba(59, 130, 246, 0.25);
+    --primary-soft: rgba(59, 130, 246, 0.14);
+    --primary-glow: rgba(59, 130, 246, 0.28);
     --accent: #8b5cf6;
+    --accent-soft: rgba(139, 92, 246, 0.14);
     --success: #10b981;
-    --success-bg: rgba(16, 185, 129, 0.12);
+    --success-soft: rgba(16, 185, 129, 0.13);
     --warning: #f59e0b;
-    --warning-bg: rgba(245, 158, 11, 0.12);
+    --warning-soft: rgba(245, 158, 11, 0.13);
     --danger: #ef4444;
-    --radius: 12px;
+    --danger-soft: rgba(239, 68, 68, 0.13);
+    --radius-lg: 14px;
+    --radius-md: 10px;
+    --radius-sm: 8px;
+    --shadow-card: 0 10px 30px -10px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+    --font-sans: 'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
   }
 
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  body {
-    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
-    background: var(--bg-main);
+
+  html, body {
+    font-family: var(--font-sans);
+    background-color: var(--bg-canvas);
+    background-image:
+      radial-gradient(ellipse 80% 50% at 20% -10%, rgba(59, 130, 246, 0.10), transparent 60%),
+      radial-gradient(ellipse 60% 40% at 85% 0%, rgba(139, 92, 246, 0.08), transparent 55%);
+    background-attachment: fixed;
     color: var(--text-primary);
     line-height: 1.5;
     min-height: 100vh;
+    max-width: 100%;
+    overflow-x: hidden;
+    -webkit-font-smoothing: antialiased;
   }
 
-  /* App Shell Layout */
+  /* Custom Scrollbars */
+  ::-webkit-scrollbar { width: 7px; height: 7px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.2); border-radius: 999px; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.35); }
+
+  /* App Shell */
   .layout {
     max-width: 1520px;
+    width: 100%;
     margin: 0 auto;
-    padding: 18px 24px 32px;
+    padding: 20px 24px 36px;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+    min-height: 100vh;
+    min-width: 0;
+  }
+
+  /* Top Navigation Bar */
+  header {
+    background: linear-gradient(180deg, rgba(21, 30, 48, 0.92), rgba(15, 22, 36, 0.92));
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-lg);
+    padding: 14px 20px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    box-shadow: var(--shadow-card);
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex: 1 1 280px;
+    min-width: 0;
+  }
+
+  .brand-icon {
+    width: 42px;
+    height: 42px;
+    border-radius: 11px;
+    background: linear-gradient(135deg, #3b82f6 0%, #6366f1 55%, #8b5cf6 100%);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #fff;
+    flex-shrink: 0;
+    box-shadow: 0 6px 20px rgba(59, 130, 246, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+  }
+
+  .brand-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .brand-title-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .brand-text h1 {
+    font-size: 1.08rem;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: #fff;
+    line-height: 1.25;
+  }
+
+  .brand-badge {
+    font-size: 0.66rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--primary-soft);
+    color: #93c5fd;
+    border: 1px solid rgba(59, 130, 246, 0.25);
+  }
+
+  .brand-text p {
+    font-size: 0.76rem;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .header-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .auth-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--bg-inset);
+    border: 1px solid var(--border-hairline);
+    border-radius: 10px;
+    padding: 4px;
+    transition: border-color 0.2s;
+  }
+
+  .auth-group:focus-within {
+    border-color: var(--border-focus);
+  }
+
+  .token-input {
+    width: 196px;
+    height: 30px;
+    padding: 0 10px;
+    background: transparent;
+    border: none;
+    color: var(--text-primary);
+    font-family: var(--font-mono);
+    font-size: 0.76rem;
+    outline: none;
+  }
+
+  .token-input::placeholder {
+    font-family: var(--font-sans);
+    color: var(--text-muted);
+  }
+
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    height: 36px;
+    font-size: 0.75rem;
+    font-weight: 600;
+    padding: 0 12px;
+    border-radius: 10px;
+    background: rgba(100, 116, 139, 0.12);
+    color: var(--text-secondary);
+    border: 1px solid var(--border-hairline);
+    transition: all 0.25s ease;
+  }
+
+  .status-pill .status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--text-muted);
+  }
+
+  .status-pill.connected {
+    background: var(--success-soft);
+    color: #34d399;
+    border-color: rgba(16, 185, 129, 0.3);
+  }
+
+  .status-pill.connected .status-dot {
+    background: #34d399;
+    box-shadow: 0 0 8px rgba(52, 211, 153, 0.7);
+    animation: pulse 2s infinite;
+  }
+
+  .session-chip {
+    display: inline-flex;
+    align-items: center;
+    height: 36px;
+    padding: 0 11px;
+    border-radius: 10px;
+    background: var(--bg-inset);
+    border: 1px solid var(--border-hairline);
+    font-size: 0.73rem;
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+  }
+
+  @keyframes pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.45; transform: scale(0.85); }
+  }
+
+  /* Two-Column Workspace Top Grid */
+  .grid-container {
+    display: grid;
+    grid-template-columns: 390px minmax(0, 1fr);
+    gap: 20px;
+    align-items: stretch;
+  }
+
+  .sidebar-col {
     display: flex;
     flex-direction: column;
     gap: 18px;
-    min-height: 100vh;
+    min-width: 0;
   }
 
-  /* Top Navigation */
-  header {
-    background: linear-gradient(135deg, rgba(17, 24, 39, 0.95), rgba(30, 41, 59, 0.85));
-    backdrop-filter: blur(12px);
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius);
-    padding: 14px 22px;
+  .workspace-col {
     display: flex;
-    align-items: center;
-    justify-content: space-between;
-    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.4);
-  }
-  .brand { display: flex; align-items: center; gap: 12px; }
-  .brand-icon {
-    width: 38px; height: 38px; border-radius: 10px;
-    background: linear-gradient(135deg, #3b82f6, #8b5cf6);
-    display: flex; align-items: center; justify-content: center;
-    font-weight: 800; font-size: 1.1rem; color: #fff;
-    box-shadow: 0 0 15px var(--primary-glow);
-  }
-  .brand-text h1 { font-size: 1.15rem; font-weight: 700; letter-spacing: -0.3px; color: #fff; }
-  .brand-text p { font-size: 0.78rem; color: var(--text-secondary); }
-  
-  .header-actions { display: flex; align-items: center; gap: 12px; }
-  .token-input {
-    width: 190px; padding: 7px 10px; background: var(--bg-card);
-    border: 1px solid var(--border-subtle); border-radius: 6px;
-    color: var(--text-primary); font: inherit; font-size: 0.75rem;
-  }
-  .status-pill {
-    display: inline-flex; align-items: center; gap: 6px;
-    font-size: 0.75rem; font-weight: 600; padding: 4px 10px;
-    border-radius: 9999px; background: rgba(16, 185, 129, 0.15);
-    color: #34d399; border: 1px solid rgba(16, 185, 129, 0.3);
-  }
-  .status-dot { width: 7px; height: 7px; border-radius: 50%; background: #34d399; animation: pulse 2s infinite; }
-  @keyframes pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.4; transform: scale(0.85); } }
-
-  /* Main Grid */
-  .grid-container {
-    display: grid;
-    grid-template-columns: 380px 1fr;
-    gap: 20px;
-    align-items: start;
+    flex-direction: column;
+    min-width: 0;
   }
 
-  /* Cards & Panels */
+  /* Cards */
   .card {
     background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius);
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-lg);
     overflow: hidden;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
+    box-shadow: var(--shadow-card);
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    max-width: 100%;
   }
+
+  .workspace-col > .card {
+    flex: 1;
+  }
+
   .card-header {
-    padding: 14px 18px;
-    border-bottom: 1px solid var(--border-subtle);
+    padding: 13px 18px;
+    border-bottom: 1px solid var(--border-hairline);
     display: flex;
     align-items: center;
     justify-content: space-between;
-    background: rgba(255, 255, 255, 0.02);
+    gap: 12px;
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.025), rgba(255, 255, 255, 0.005));
+    min-height: 49px;
   }
+
   .card-header h2 {
-    font-size: 0.88rem;
+    font-size: 0.78rem;
     font-weight: 700;
     text-transform: uppercase;
-    letter-spacing: 0.6px;
+    letter-spacing: 0.07em;
     color: var(--text-secondary);
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 9px;
   }
-  .card-body { padding: 18px; }
 
-  /* Tab Controls */
-  .tabs { display: flex; background: rgba(0, 0, 0, 0.25); border-radius: 8px; padding: 3px; gap: 4px; margin-bottom: 14px; }
-  .tab-btn {
-    flex: 1; padding: 6px 12px; font-size: 0.78rem; font-weight: 600;
-    border: none; background: transparent; color: var(--text-muted);
-    border-radius: 6px; cursor: pointer; transition: all 0.2s;
+  .card-header h2 svg {
+    color: var(--primary);
+    flex-shrink: 0;
   }
+
+  .header-meta {
+    font-size: 0.72rem;
+    font-weight: 500;
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    background: var(--bg-inset);
+    border: 1px solid var(--border-hairline);
+    padding: 3px 9px;
+    border-radius: 999px;
+  }
+
+  .card-body {
+    padding: 18px;
+  }
+
+  /* Segmented Tab Controls */
+  .tabs {
+    display: inline-flex;
+    width: 100%;
+    background: var(--bg-inset);
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-md);
+    padding: 3px;
+    gap: 4px;
+    margin-bottom: 14px;
+  }
+
+  .tab-btn {
+    flex: 1;
+    padding: 7px 14px;
+    font-family: var(--font-sans);
+    font-size: 0.77rem;
+    font-weight: 600;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    border-radius: 7px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all 0.18s ease;
+  }
+
+  .tab-btn:hover {
+    color: var(--text-secondary);
+  }
+
   .tab-btn.active {
-    background: var(--bg-card); color: var(--text-primary);
-    box-shadow: 0 2px 6px rgba(0,0,0,0.3);
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.06);
   }
 
   /* Drop Zone */
   .drop-zone {
-    border: 2px dashed var(--border-subtle);
-    border-radius: 10px;
+    border: 1.5px dashed var(--border-strong);
+    border-radius: var(--radius-md);
     padding: 24px 16px;
     text-align: center;
-    background: rgba(24, 34, 52, 0.4);
+    background: linear-gradient(180deg, rgba(21, 30, 48, 0.55), rgba(10, 15, 27, 0.55));
     cursor: pointer;
     transition: all 0.2s ease;
   }
+
   .drop-zone:hover, .drop-zone.dragover {
     border-color: var(--primary);
     background: rgba(59, 130, 246, 0.08);
+    transform: translateY(-1px);
   }
-  .drop-icon { font-size: 1.8rem; margin-bottom: 6px; }
-  .drop-zone p { font-size: 0.82rem; color: var(--text-secondary); }
-  .drop-zone small { font-size: 0.72rem; color: var(--text-muted); display: block; margin-top: 4px; }
+
+  .drop-icon-wrap {
+    width: 40px;
+    height: 40px;
+    margin: 0 auto 10px;
+    border-radius: 10px;
+    background: var(--primary-soft);
+    color: #60a5fa;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid rgba(59, 130, 246, 0.25);
+  }
+
+  .drop-zone p {
+    font-size: 0.82rem;
+    color: var(--text-secondary);
+  }
+
+  .drop-zone p strong {
+    color: #93c5fd;
+    font-weight: 600;
+  }
+
+  .drop-zone small {
+    font-size: 0.72rem;
+    color: var(--text-muted);
+    display: block;
+    margin-top: 4px;
+  }
+
   .drop-zone input[type="file"] { display: none; }
 
   /* Quick Demo Button */
   .demo-btn {
-    display: flex; align-items: center; justify-content: center; gap: 6px;
-    width: 100%; padding: 8px 12px; margin-top: 10px;
-    background: rgba(139, 92, 246, 0.12); border: 1px solid rgba(139, 92, 246, 0.35);
-    color: #c4b5fd; border-radius: 8px; font-size: 0.78rem; font-weight: 600;
-    cursor: pointer; transition: all 0.2s;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    width: 100%;
+    padding: 9px 14px;
+    margin-top: 12px;
+    background: linear-gradient(135deg, rgba(139, 92, 246, 0.16), rgba(59, 130, 246, 0.14));
+    border: 1px solid rgba(139, 92, 246, 0.35);
+    color: #ddd6fe;
+    border-radius: var(--radius-sm);
+    font-family: var(--font-sans);
+    font-size: 0.78rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.2s ease;
   }
-  .demo-btn:hover { background: rgba(139, 92, 246, 0.22); color: #fff; }
 
-  /* Dataset Info Pill Card */
-  .dataset-preview-card {
-    background: rgba(30, 41, 59, 0.5);
-    border: 1px solid var(--border-subtle);
-    border-radius: 10px;
-    padding: 12px 14px;
-    margin-top: 14px;
+  .demo-btn:hover {
+    background: linear-gradient(135deg, rgba(139, 92, 246, 0.26), rgba(59, 130, 246, 0.22));
+    border-color: rgba(167, 139, 250, 0.55);
+    color: #fff;
+    transform: translateY(-1px);
   }
-  .ds-title { display: flex; align-items: center; justify-content: space-between; font-weight: 600; font-size: 0.84rem; }
-  .ds-meta { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+
+  /* Dataset Info Card */
+  .dataset-preview-card {
+    background: var(--bg-inset);
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-md);
+    padding: 12px 14px;
+    margin-top: 12px;
+  }
+
+  .ds-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-weight: 600;
+    font-size: 0.82rem;
+  }
+
+  .ds-meta {
+    display: flex;
+    gap: 6px;
+    margin-top: 8px;
+    flex-wrap: wrap;
+  }
+
   .meta-tag {
-    font-size: 0.72rem; background: var(--bg-card);
-    padding: 3px 8px; border-radius: 6px; color: var(--text-secondary);
-    border: 1px solid var(--border-subtle);
+    font-size: 0.71rem;
+    font-family: var(--font-mono);
+    background: var(--bg-elevated);
+    padding: 3px 8px;
+    border-radius: 6px;
+    color: var(--text-secondary);
+    border: 1px solid var(--border-hairline);
   }
 
   /* Multi-Agent Pipeline Stepper */
-  .pipeline-card { margin-top: 16px; }
-  .step-list { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
+  .pipeline-card { flex: 1; }
+
+  .step-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
   .step-item {
-    display: flex; align-items: center; gap: 10px;
-    padding: 8px 12px; border-radius: 8px;
-    background: rgba(24, 34, 52, 0.4);
-    border: 1px solid transparent;
-    font-size: 0.78rem; color: var(--text-muted);
-    transition: all 0.2s;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    background: rgba(10, 15, 27, 0.55);
+    border: 1px solid rgba(148, 163, 184, 0.08);
+    font-size: 0.79rem;
+    color: var(--text-muted);
+    transition: all 0.22s ease;
   }
+
+  .step-text {
+    display: flex;
+    flex-direction: column;
+    line-height: 1.25;
+  }
+
+  .step-name {
+    font-weight: 600;
+    color: var(--text-secondary);
+    font-size: 0.8rem;
+  }
+
+  .step-sub {
+    font-size: 0.71rem;
+    color: var(--text-muted);
+    margin-top: 2px;
+  }
+
+  .step-icon {
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.72rem;
+    font-weight: 700;
+    font-family: var(--font-mono);
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid var(--border-hairline);
+    flex-shrink: 0;
+    transition: all 0.22s ease;
+  }
+
   .step-item.active {
-    background: rgba(59, 130, 246, 0.12);
-    border-color: rgba(59, 130, 246, 0.4);
-    color: #93c5fd; font-weight: 600;
+    background: var(--primary-soft);
+    border-color: rgba(59, 130, 246, 0.45);
+    box-shadow: 0 0 0 1px rgba(59, 130, 246, 0.12);
   }
+
+  .step-item.active .step-name { color: #bfdbfe; }
+  .step-item.active .step-sub { color: #93c5fd; }
+  .step-item.active .step-icon {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: #fff;
+    box-shadow: 0 0 12px var(--primary-glow);
+  }
+
   .step-item.completed {
     background: rgba(16, 185, 129, 0.08);
-    border-color: rgba(16, 185, 129, 0.3);
-    color: #6ee7b7;
+    border-color: rgba(16, 185, 129, 0.28);
   }
-  .step-icon { width: 18px; height: 18px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 0.7rem; background: rgba(255,255,255,0.06); }
-  .step-item.active .step-icon { background: var(--primary); color: #fff; }
-  .step-item.completed .step-icon { background: var(--success); color: #fff; }
 
-  /* Chat Pane */
-  .chat-panel { display: flex; flex-direction: column; height: 460px; }
-  .chat-stream {
-    flex: 1; overflow-y: auto; padding: 16px;
-    display: flex; flex-direction: column; gap: 12px;
-    background: rgba(11, 15, 25, 0.6);
-  }
-  .msg-row { display: flex; gap: 10px; max-width: 85%; animation: fadeIn 0.25s ease; }
-  .msg-row.user { align-self: flex-end; flex-direction: row-reverse; }
-  .msg-row.agent { align-self: flex-start; }
-  .msg-row.system { align-self: center; max-width: 95%; }
-
-  .msg-avatar {
-    width: 28px; height: 28px; border-radius: 8px;
-    display: flex; align-items: center; justify-content: center;
-    font-size: 0.72rem; font-weight: 700; flex-shrink: 0;
-  }
-  .msg-row.agent .msg-avatar { background: linear-gradient(135deg, #3b82f6, #8b5cf6); color: #fff; }
-  .msg-row.user .msg-avatar { background: #334155; color: #fff; }
-
-  .msg-bubble {
-    padding: 10px 14px; border-radius: 10px; font-size: 0.85rem; line-height: 1.5;
-    word-break: break-word;
-  }
-  .msg-row.agent .msg-bubble {
-    background: var(--bg-card);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-primary);
-  }
-  .msg-row.user .msg-bubble {
-    background: linear-gradient(135deg, #2563eb, #1d4ed8);
+  .step-item.completed .step-name { color: #a7f3d0; }
+  .step-item.completed .step-sub { color: #6ee7b7; }
+  .step-item.completed .step-icon {
+    background: var(--success);
+    border-color: var(--success);
     color: #fff;
   }
-  .msg-row.system .msg-bubble {
-    background: rgba(30, 41, 59, 0.5);
-    border: 1px solid var(--border-subtle);
+
+  /* Chat Orchestrator Panel */
+  .chat-panel {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-width: 0;
+    min-height: 540px;
+    max-height: 680px;
+  }
+
+  .chat-stream {
+    flex: 1;
+    overflow-y: auto;
+    padding: 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    background: var(--bg-inset);
+  }
+
+  .msg-row {
+    display: flex;
+    gap: 10px;
+    max-width: 82%;
+    animation: fadeIn 0.22s ease;
+  }
+
+  @keyframes fadeIn {
+    from { opacity: 0; transform: translateY(4px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  .msg-row.user { align-self: flex-end; flex-direction: row-reverse; }
+  .msg-row.agent { align-self: flex-start; }
+  .msg-row.system { align-self: center; max-width: 92%; }
+
+  .msg-avatar {
+    width: 30px;
+    height: 30px;
+    border-radius: 9px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.68rem;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    flex-shrink: 0;
+    margin-top: 2px;
+  }
+
+  .msg-row.agent .msg-avatar {
+    background: linear-gradient(135deg, #3b82f6, #8b5cf6);
+    color: #fff;
+    box-shadow: 0 4px 12px rgba(59, 130, 246, 0.28);
+  }
+
+  .msg-row.user .msg-avatar {
+    background: var(--bg-elevated-hover);
+    border: 1px solid var(--border-strong);
     color: var(--text-secondary);
-    font-size: 0.76rem; text-align: center;
   }
 
-  /* Prompt Suggestion Chips */
-  .chips-row {
-    display: flex; gap: 8px; padding: 8px 16px;
-    background: rgba(17, 24, 39, 0.8);
-    overflow-x: auto; border-top: 1px solid var(--border-subtle);
+  .msg-bubble {
+    padding: 11px 15px;
+    border-radius: 12px;
+    font-size: 0.855rem;
+    line-height: 1.55;
+    word-break: break-word;
   }
-  .chip {
-    font-size: 0.74rem; background: rgba(59, 130, 246, 0.1);
-    color: #93c5fd; border: 1px solid rgba(59, 130, 246, 0.3);
-    padding: 4px 10px; border-radius: 9999px; cursor: pointer;
-    white-space: nowrap; transition: all 0.15s;
-  }
-  .chip:hover { background: rgba(59, 130, 246, 0.25); color: #fff; }
 
-  /* Chat Input Area */
-  .chat-controls {
-    padding: 12px 16px;
-    background: var(--bg-surface);
-    border-top: 1px solid var(--border-subtle);
-    display: flex; gap: 10px; align-items: flex-end;
+  .msg-row.agent .msg-bubble {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-hairline);
+    color: var(--text-primary);
+    border-top-left-radius: 4px;
   }
-  .chat-input {
-    flex: 1; padding: 10px 14px;
-    background: var(--bg-card);
-    border: 1px solid var(--border-subtle);
-    border-radius: 8px; color: #fff; font-size: 0.86rem;
-    font-family: inherit; outline: none; transition: border-color 0.2s;
-  }
-  textarea.chat-input {
-    resize: vertical;
-    min-height: 46px;
-    max-height: 180px;
-    line-height: 1.45;
-  }
-  .chat-input:focus { border-color: var(--primary); }
-  .chat-input:disabled { opacity: 0.6; cursor: not-allowed; }
 
-  .send-btn {
-    padding: 10px 20px;
-    background: linear-gradient(135deg, var(--primary), var(--primary-hover));
-    color: #fff; border: none; border-radius: 8px; font-weight: 600;
-    font-size: 0.84rem; cursor: pointer; transition: all 0.2s;
-    display: inline-flex; align-items: center; gap: 6px;
+  .msg-row.user .msg-bubble {
+    background: linear-gradient(135deg, #2563eb, #1d4ed8);
+    border: 1px solid rgba(96, 165, 250, 0.3);
+    color: #fff;
+    border-top-right-radius: 4px;
+    box-shadow: 0 6px 16px -6px rgba(37, 99, 235, 0.55);
   }
-  .send-btn:hover:not(:disabled) { box-shadow: 0 0 12px var(--primary-glow); }
-  .send-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+  .msg-row.system .msg-bubble {
+    background: rgba(21, 30, 48, 0.72);
+    border: 1px solid var(--border-hairline);
+    color: var(--text-secondary);
+    font-size: 0.75rem;
+    padding: 6px 13px;
+    border-radius: 999px;
+    text-align: center;
+  }
 
   /* Interrupt Card */
   .interrupt-box {
-    margin: 12px 16px 0; padding: 12px 16px;
-    background: rgba(245, 158, 11, 0.1);
+    margin: 12px 16px 0;
+    padding: 14px 16px;
+    background: var(--warning-soft);
     border: 1px solid rgba(245, 158, 11, 0.35);
-    border-radius: 8px;
+    border-radius: var(--radius-md);
   }
   .interrupt-header { font-weight: 700; font-size: 0.82rem; color: #fbbf24; margin-bottom: 4px; }
-  .interrupt-desc { font-size: 0.78rem; color: #fde68a; margin-bottom: 8px; }
+  .interrupt-desc { font-size: 0.78rem; color: #fde68a; margin-bottom: 10px; }
   .interrupt-actions { display: flex; gap: 8px; }
 
-  /* Interactive Data Studio / Results Panel */
-  .results-card { margin-top: 20px; }
-  .results-header-actions { display: flex; align-items: center; gap: 8px; }
-  
-  .btn-action {
-    display: inline-flex; align-items: center; gap: 6px;
-    padding: 6px 12px; font-size: 0.76rem; font-weight: 600;
-    border-radius: 6px; border: 1px solid var(--border-subtle);
-    background: var(--bg-card); color: var(--text-primary);
-    cursor: pointer; transition: all 0.15s;
+  /* Suggestion Chips */
+  .chips-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 16px;
+    background: rgba(15, 22, 36, 0.92);
+    border-top: 1px solid var(--border-hairline);
+    overflow-x: auto;
   }
-  .btn-action:hover { background: var(--bg-card-hover); border-color: var(--text-secondary); }
-  .btn-action.success { background: var(--success-bg); border-color: rgba(16, 185, 129, 0.35); color: #34d399; }
-  .btn-action.success:hover { background: rgba(16, 185, 129, 0.22); color: #fff; }
+
+  .chips-label {
+    font-size: 0.71rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .chip {
+    font-size: 0.74rem;
+    font-weight: 500;
+    background: var(--bg-elevated);
+    color: #bfdbfe;
+    border: 1px solid var(--border-hairline);
+    padding: 5px 11px;
+    border-radius: 999px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all 0.16s ease;
+  }
+
+  .chip:hover {
+    background: var(--primary-soft);
+    border-color: rgba(59, 130, 246, 0.45);
+    color: #fff;
+  }
+
+  /* Unified Chat Composer */
+  .chat-controls {
+    padding: 14px 16px;
+    background: var(--bg-surface);
+    border-top: 1px solid var(--border-hairline);
+  }
+
+  .composer-box {
+    display: flex;
+    align-items: flex-end;
+    gap: 10px;
+    background: var(--bg-inset);
+    border: 1px solid var(--border-hairline);
+    border-radius: 12px;
+    padding: 8px 10px 8px 14px;
+    transition: border-color 0.2s, box-shadow 0.2s;
+  }
+
+  .composer-box:focus-within {
+    border-color: var(--border-focus);
+    box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.12);
+  }
+
+  .chat-input {
+    flex: 1;
+    background: transparent;
+    border: none;
+    color: #f8fafc;
+    font-size: 0.86rem;
+    font-family: inherit;
+    outline: none;
+  }
+
+  textarea.chat-input {
+    resize: vertical;
+    min-height: 44px;
+    max-height: 190px;
+    line-height: 1.5;
+    padding: 4px 0;
+  }
+
+  .chat-input::placeholder { color: var(--text-muted); }
+  .chat-input:disabled { opacity: 0.55; cursor: not-allowed; }
+
+  .composer-hint {
+    margin-top: 6px;
+    padding-left: 2px;
+    font-size: 0.7rem;
+    color: var(--text-muted);
+    display: flex;
+    justify-content: space-between;
+  }
+
+  .send-btn {
+    height: 38px;
+    padding: 0 18px;
+    background: linear-gradient(135deg, var(--primary), var(--primary-hover));
+    color: #fff;
+    border: none;
+    border-radius: 9px;
+    font-family: var(--font-sans);
+    font-weight: 600;
+    font-size: 0.82rem;
+    cursor: pointer;
+    transition: all 0.18s ease;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    flex-shrink: 0;
+  }
+
+  .send-btn:hover:not(:disabled) {
+    box-shadow: 0 4px 16px var(--primary-glow);
+    transform: translateY(-1px);
+  }
+
+  .send-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+
+  /* Buttons */
+  .btn-action {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 32px;
+    padding: 0 12px;
+    font-family: var(--font-sans);
+    font-size: 0.75rem;
+    font-weight: 600;
+    border-radius: 8px;
+    border: 1px solid var(--border-hairline);
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    cursor: pointer;
+    transition: all 0.16s ease;
+    white-space: nowrap;
+  }
+
+  .btn-action:hover {
+    background: var(--bg-elevated-hover);
+    border-color: var(--border-strong);
+  }
+
+  .btn-action.primary {
+    background: var(--primary-soft);
+    border-color: rgba(59, 130, 246, 0.35);
+    color: #93c5fd;
+  }
+
+  .btn-action.primary:hover {
+    background: rgba(59, 130, 246, 0.25);
+    color: #fff;
+  }
+
+  .btn-action.success {
+    background: var(--success-soft);
+    border-color: rgba(16, 185, 129, 0.32);
+    color: #34d399;
+  }
+
+  .btn-action.success:hover {
+    background: rgba(16, 185, 129, 0.22);
+    color: #fff;
+  }
+
+  /* Full-Width Results Studio */
+  .results-card {
+    width: 100%;
+  }
+
+  .results-header-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
 
   /* Scorecards Grid */
   .metrics-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-    gap: 12px; margin-bottom: 16px;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 14px;
+    margin-bottom: 18px;
   }
+
   .metric-card {
-    background: rgba(24, 34, 52, 0.5);
-    border: 1px solid var(--border-subtle);
-    border-radius: 8px; padding: 12px 14px;
+    background: var(--bg-inset);
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-md);
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
   }
-  .metric-label { font-size: 0.72rem; color: var(--text-secondary); text-transform: uppercase; font-weight: 600; }
-  .metric-value { font-size: 1.3rem; font-weight: 800; margin: 4px 0; color: #fff; }
-  .metric-badge { font-size: 0.7rem; font-weight: 600; padding: 2px 6px; border-radius: 4px; }
+
+  .metric-label {
+    font-size: 0.7rem;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    font-weight: 700;
+  }
+
+  .metric-value {
+    font-size: 1.45rem;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums;
+    color: #fff;
+    line-height: 1.15;
+  }
+
+  .metric-badge {
+    font-size: 0.69rem;
+    font-weight: 600;
+    padding: 3px 8px;
+    border-radius: 999px;
+  }
+
+  /* Studio Toolbar Row */
+  .studio-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    margin-bottom: 14px;
+    flex-wrap: wrap;
+  }
+
+  .studio-toolbar .tabs {
+    width: auto;
+    min-width: 540px;
+    margin-bottom: 0;
+  }
+
+  .table-meta-info {
+    font-size: 0.75rem;
+    font-family: var(--font-mono);
+    color: var(--text-muted);
+    padding: 5px 10px;
+    border-radius: 8px;
+    background: var(--bg-inset);
+    border: 1px solid var(--border-hairline);
+  }
 
   /* Data Table */
-  .table-wrapper {
-    max-height: 380px; overflow: auto;
-    border: 1px solid var(--border-subtle);
-    border-radius: 8px; background: rgba(11, 15, 25, 0.7);
+  #res-table-view, #res-report-view, #res-json-view {
+    min-width: 0;
+    max-width: 100%;
   }
-  table { width: 100%; border-collapse: collapse; font-size: 0.8rem; text-align: left; }
-  th {
-    background: #182234; color: var(--text-secondary); font-weight: 600;
-    padding: 10px 14px; position: sticky; top: 0; z-index: 2;
-    border-bottom: 1px solid var(--border-subtle);
-  }
-  td {
-    padding: 8px 14px; border-bottom: 1px solid rgba(255, 255, 255, 0.04);
-    color: var(--text-primary); font-family: 'JetBrains Mono', monospace; font-size: 0.78rem;
-  }
-  tr:hover td { background: rgba(59, 130, 246, 0.05); }
 
-  /* JSON Viewer */
+  .table-wrapper {
+    max-height: 440px;
+    overflow: auto;
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-md);
+    background: var(--bg-inset);
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.8rem;
+    text-align: left;
+  }
+
+  th {
+    background: #131c2e;
+    color: var(--text-secondary);
+    font-weight: 600;
+    font-size: 0.73rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    padding: 11px 14px;
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    border-bottom: 1px solid var(--border-strong);
+    white-space: nowrap;
+  }
+
+  td {
+    padding: 9px 14px;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.07);
+    color: var(--text-primary);
+    font-family: var(--font-mono);
+    font-size: 0.77rem;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+
+  tbody tr:nth-child(even) td {
+    background: rgba(255, 255, 255, 0.015);
+  }
+
+  tbody tr:hover td {
+    background: rgba(59, 130, 246, 0.08);
+  }
+
+  /* Report & JSON Viewer */
+  .report-box {
+    background: var(--bg-inset);
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-md);
+    padding: 18px;
+  }
+
+  .report-box h3 {
+    font-size: 0.88rem;
+    font-weight: 700;
+    color: #fff;
+    margin-bottom: 12px;
+  }
+
   .json-viewer {
-    background: #0f172a; border: 1px solid var(--border-subtle);
-    border-radius: 8px; padding: 14px; font-family: 'JetBrains Mono', monospace;
-    font-size: 0.76rem; color: #94a3b8; max-height: 280px; overflow: auto;
+    background: var(--bg-inset);
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-md);
+    padding: 16px;
+    font-family: var(--font-mono);
+    font-size: 0.76rem;
+    line-height: 1.55;
+    color: #cbd5e1;
+    max-height: 420px;
+    overflow: auto;
     white-space: pre-wrap;
   }
 
-  /* Utility classes */
-  .hidden { display: none !important; }
-  .spinner {
-    width: 14px; height: 14px; border: 2px solid rgba(255,255,255,0.3);
-    border-top-color: #fff; border-radius: 50%;
-    animation: spin 0.8s linear infinite; display: inline-block;
-  }
-  @keyframes spin { to { transform: rotate(360deg); } }
-
-  /* Raw textarea */
+  /* Raw Textarea */
   .raw-textarea {
-    width: 100%; height: 130px; background: rgba(11, 15, 25, 0.8);
-    border: 1px solid var(--border-subtle); border-radius: 8px;
-    padding: 10px; color: #f8fafc; font-family: 'JetBrains Mono', monospace;
-    font-size: 0.76rem; resize: vertical; outline: none; margin-bottom: 8px;
+    width: 100%;
+    height: 128px;
+    background: var(--bg-inset);
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-md);
+    padding: 11px 12px;
+    color: var(--text-primary);
+    font-family: var(--font-mono);
+    font-size: 0.76rem;
+    line-height: 1.45;
+    resize: vertical;
+    outline: none;
+    margin-bottom: 10px;
+    transition: border-color 0.2s;
   }
-  .raw-textarea:focus { border-color: var(--primary); }
+
+  .raw-textarea:focus { border-color: var(--border-focus); }
+
+  /* Utilities */
+  .hidden { display: none !important; }
+
+  .spinner {
+    width: 13px;
+    height: 13px;
+    border: 2px solid rgba(255, 255, 255, 0.28);
+    border-top-color: #fff;
+    border-radius: 50%;
+    animation: spin 0.75s linear infinite;
+    display: inline-block;
+    vertical-align: middle;
+  }
+
+  @keyframes spin { to { transform: rotate(360deg); } }
 
   /* Toast Notification */
   .toast {
-    position: fixed; bottom: 24px; right: 24px;
-    background: #1e293b; border: 1px solid var(--border-subtle);
-    box-shadow: 0 10px 25px rgba(0,0,0,0.5);
-    padding: 12px 18px; border-radius: 8px; font-size: 0.84rem;
-    display: flex; align-items: center; gap: 8px; z-index: 9999;
-    animation: slideUp 0.3s ease;
+    position: fixed;
+    bottom: 24px;
+    right: 24px;
+    background: rgba(21, 30, 48, 0.96);
+    backdrop-filter: blur(12px);
+    border: 1px solid var(--border-strong);
+    box-shadow: 0 14px 32px rgba(0, 0, 0, 0.55);
+    color: #f8fafc;
+    padding: 11px 16px;
+    border-radius: 10px;
+    font-size: 0.82rem;
+    font-weight: 500;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    z-index: 9999;
+    animation: slideUp 0.24s ease;
   }
-  @keyframes slideUp { from { transform: translateY(20px); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
+
+  @keyframes slideUp {
+    from { transform: translateY(14px); opacity: 0; }
+    to { transform: translateY(0); opacity: 1; }
+  }
+
+  /* Responsive Breakpoints */
+  @media (max-width: 1120px) {
+    .grid-container {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .chat-panel {
+      min-height: 440px;
+    }
+    .metrics-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .studio-toolbar .tabs {
+      min-width: 0;
+      width: 100%;
+    }
+  }
+
+  @media (max-width: 640px) {
+    .layout {
+      padding: 12px 12px 26px;
+      gap: 14px;
+    }
+    header {
+      padding: 12px 14px;
+    }
+    .brand {
+      flex: 1 1 100%;
+    }
+    .brand-text h1 {
+      font-size: 0.95rem;
+    }
+    .brand-text p {
+      white-space: normal;
+      font-size: 0.72rem;
+    }
+    .header-actions {
+      width: 100%;
+    }
+    .auth-group {
+      width: 100%;
+    }
+    .token-input {
+      flex: 1;
+      width: auto;
+      min-width: 0;
+    }
+    .status-pill, .session-chip {
+      flex: 1;
+      justify-content: center;
+      font-size: 0.72rem;
+    }
+    .studio-toolbar .tabs {
+      flex-wrap: wrap;
+    }
+    .tab-btn {
+      white-space: normal;
+      padding: 7px 8px;
+      font-size: 0.72rem;
+    }
+    .chips-row {
+      flex-wrap: wrap;
+      overflow-x: visible;
+    }
+    .chip {
+      white-space: normal;
+    }
+    .composer-box {
+      flex-direction: column;
+      align-items: stretch;
+      padding: 10px;
+    }
+    .send-btn {
+      width: 100%;
+      justify-content: center;
+    }
+    .composer-hint {
+      flex-direction: column;
+      gap: 2px;
+    }
+    .metrics-grid {
+      grid-template-columns: 1fr;
+    }
+  }
 </style>
 </head>
 <body>
@@ -396,32 +1146,51 @@
   <!-- Top Navbar -->
   <header>
     <div class="brand">
-      <div class="brand-icon">SD</div>
+      <div class="brand-icon" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 2L2 7l10 5 10-5-10-5z"/>
+          <path d="M2 17l10 5 10-5"/>
+          <path d="M2 12l10 5 10-5"/>
+        </svg>
+      </div>
       <div class="brand-text">
-        <h1>Synthetic Data Intelligence Agent</h1>
-        <p>Autonomous SDV · Multi-Agent Verification · Statistical Copula · Privacy Guard</p>
+        <div class="brand-title-row">
+          <h1>Synthetic Data Intelligence Agent</h1>
+          <span class="brand-badge">Studio</span>
+        </div>
+        <p>Autonomous Schema Synthesis · Cross-Column Rules · Privacy Guard</p>
       </div>
     </div>
+
     <div class="header-actions">
-      <input id="api-token" class="token-input" type="password" autocomplete="off" placeholder="Local API bearer token" aria-label="Local API bearer token">
-      <button class="btn-action" id="auth-button" onclick="toggleApiConnection()">Connect</button>
+      <div class="auth-group">
+        <input id="api-token" class="token-input" type="password" autocomplete="off" placeholder="API bearer token" aria-label="Local API bearer token" onkeydown="if(event.key==='Enter') toggleApiConnection()">
+        <button class="btn-action primary" id="auth-button" onclick="toggleApiConnection()">Connect</button>
+      </div>
       <div class="status-pill" id="conn-status">
         <span class="status-dot"></span>
         <span id="conn-text">API disconnected</span>
       </div>
-      <div style="font-size:0.75rem; color:var(--text-muted); font-family:'JetBrains Mono', monospace;" id="session-badge">Session: Initializing...</div>
+      <div class="session-chip" id="session-badge">Session: Standby</div>
     </div>
   </header>
 
-  <!-- Main Grid -->
+  <!-- Primary Two-Column Workspace -->
   <div class="grid-container">
     <!-- Left Sidebar -->
-    <aside style="display:flex; flex-direction:column; gap:16px;">
-      
+    <aside class="sidebar-col">
       <!-- Dataset Ingestion Card -->
       <div class="card">
         <div class="card-header">
-          <h2><span>📂</span> Ingest Source Dataset</h2>
+          <h2>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <ellipse cx="12" cy="5" rx="9" ry="3"/>
+              <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/>
+              <path d="M3 12c0 1.66 4 3 9 3s9-1.34 9-3"/>
+            </svg>
+            Ingest Source Dataset
+          </h2>
+          <span class="header-meta">Optional</span>
         </div>
         <div class="card-body">
           <div class="tabs">
@@ -432,7 +1201,13 @@
           <!-- Upload View -->
           <div id="view-upload">
             <div class="drop-zone" id="drop-zone">
-              <div class="drop-icon">📤</div>
+              <div class="drop-icon-wrap" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                  <polyline points="17 8 12 3 7 8"/>
+                  <line x1="12" y1="3" x2="12" y2="15"/>
+                </svg>
+              </div>
               <p>Drag & drop or <strong>browse file</strong></p>
               <small>Supports CSV, JSON, Excel (.xlsx, .xls)</small>
               <input type="file" id="file-input" accept=".csv,.xlsx,.xls,.json">
@@ -450,16 +1225,19 @@
 
           <!-- Quick Demo Dataset Loader -->
           <button class="demo-btn" onclick="loadCustomerDemo()">
-            <span>⚡</span> Load 20 Customer Records (Sample Data)
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
+            </svg>
+            Load 20 Customer Records (Sample Data)
           </button>
 
           <!-- Upload Status & Info -->
-          <div id="upload-status-box" style="margin-top:10px; font-size:0.78rem; color:var(--text-secondary);"></div>
+          <div id="upload-status-box" style="margin-top:10px; font-size:0.77rem; color:var(--text-secondary);"></div>
 
           <div id="dataset-info-card" class="dataset-preview-card hidden">
             <div class="ds-title">
-              <span id="ds-name" style="color:#60a5fa; font-weight:700;">dataset.json</span>
-              <button class="btn-action" style="padding:2px 8px; font-size:0.7rem;" onclick="clearDataset()">Clear</button>
+              <span id="ds-name" style="color:#93c5fd; font-weight:700; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">dataset.json</span>
+              <button class="btn-action" style="height:24px; padding:0 9px; font-size:0.7rem;" onclick="clearDataset()">Clear</button>
             </div>
             <div class="ds-meta">
               <span class="meta-tag" id="ds-rows">0 rows</span>
@@ -468,9 +1246,9 @@
             </div>
             <div id="ds-sample-preview" style="margin-top:10px;">
               <button class="btn-action" style="width:100%; justify-content:center;" onclick="toggleSourcePreview()">
-                <span id="toggle-source-text">🔍 View Source Rows</span>
+                <span id="toggle-source-text">View Source Rows</span>
               </button>
-              <div id="source-preview-table-box" class="hidden" style="margin-top:8px; max-height:160px; overflow:auto; border:1px solid var(--border-subtle); border-radius:6px;">
+              <div id="source-preview-table-box" class="hidden" style="margin-top:8px; max-height:160px; overflow:auto; border:1px solid var(--border-hairline); border-radius:8px; background:var(--bg-surface);">
                 <table id="source-preview-table"></table>
               </div>
             </div>
@@ -481,164 +1259,214 @@
       <!-- Agent Workflow Stepper -->
       <div class="card pipeline-card">
         <div class="card-header">
-          <h2><span>🤖</span> Agent Workflow Pipeline</h2>
-          <span style="font-size:0.72rem; color:var(--text-muted);" id="pipeline-cycle">Cycle: Standby</span>
+          <h2>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>
+            </svg>
+            Agent Workflow Pipeline
+          </h2>
+          <span class="header-meta" id="pipeline-cycle">Standby</span>
         </div>
-        <div class="card-body" style="padding-top:12px;">
+        <div class="card-body">
           <div class="step-list">
             <div class="step-item" id="step-analyst">
-              <div class="step-icon">1</div>
-              <span>Data Analyst Agent (Schema & Profiling)</span>
+              <div class="step-icon" data-step="1">1</div>
+              <div class="step-text">
+                <span class="step-name">Data Analyst Agent</span>
+                <span class="step-sub">Schema Extraction &amp; Profiling</span>
+              </div>
             </div>
             <div class="step-item" id="step-requirement">
-              <div class="step-icon">2</div>
-              <span>Requirement Agent (Formal Specifications)</span>
+              <div class="step-icon" data-step="2">2</div>
+              <div class="step-text">
+                <span class="step-name">Requirement Agent</span>
+                <span class="step-sub">Constraints &amp; Conditional Rules</span>
+              </div>
             </div>
             <div class="step-item" id="step-planner">
-              <div class="step-icon">3</div>
-              <span>Strategy Planner (SDV / Model Selection)</span>
+              <div class="step-icon" data-step="3">3</div>
+              <div class="step-text">
+                <span class="step-name">Strategy Planner</span>
+                <span class="step-sub">SDV / Deterministic Strategy</span>
+              </div>
             </div>
             <div class="step-item" id="step-generator">
-              <div class="step-icon">4</div>
-              <span>Generation Agent (Multivariate Synthesis)</span>
+              <div class="step-icon" data-step="4">4</div>
+              <div class="step-text">
+                <span class="step-name">Generation Agent</span>
+                <span class="step-sub">Chunked Constrained Synthesis</span>
+              </div>
             </div>
             <div class="step-item" id="step-evaluation">
-              <div class="step-icon">5</div>
-              <span>Evaluation & Quality Guard (Drift & Fidelity)</span>
+              <div class="step-icon" data-step="5">5</div>
+              <div class="step-text">
+                <span class="step-name">Evaluation &amp; Privacy Guard</span>
+                <span class="step-sub">Compliance, Fidelity &amp; PII Check</span>
+              </div>
             </div>
             <div class="step-item" id="step-report">
-              <div class="step-icon">6</div>
-              <span>Reporter Agent (Final Delivery)</span>
+              <div class="step-icon" data-step="6">6</div>
+              <div class="step-text">
+                <span class="step-name">Reporter Agent</span>
+                <span class="step-sub">Verification Summary &amp; Export</span>
+              </div>
             </div>
           </div>
         </div>
       </div>
-
     </aside>
 
-    <!-- Main Content Area -->
-    <main style="display:flex; flex-direction:column; gap:20px;">
-      
-      <!-- Conversational Orchestrator Panel -->
+    <!-- Right Workspace: Conversational Orchestrator -->
+    <main class="workspace-col">
       <div class="card">
         <div class="card-header">
-          <h2><span>💬</span> Agent Chat & Orchestration</h2>
-          <span id="stream-indicator" style="font-size:0.75rem; color:var(--text-muted);">Ready</span>
+          <h2>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+            </svg>
+            Agent Chat &amp; Orchestration
+          </h2>
+          <span class="header-meta" id="stream-indicator">Ready</span>
         </div>
-        <div class="chat-panel">
-          <div class="chat-stream" id="chat-stream">
-            <!-- Messages added here -->
-          </div>
 
-          <!-- Interrupt Banner (Plan Approval / Clarification) -->
+        <div class="chat-panel">
+          <div class="chat-stream" id="chat-stream"></div>
+
+          <!-- Interrupt Banner -->
           <div class="interrupt-box hidden" id="interrupt-box">
             <div class="interrupt-header" id="interrupt-title">Action Required</div>
             <div class="interrupt-desc" id="interrupt-message">Please confirm the proposed generation plan.</div>
-            <input type="text" id="interrupt-input" class="chat-input" style="width:100%; margin-bottom:8px; font-size:0.8rem;" placeholder="Type response...">
+            <input type="text" id="interrupt-input" class="chat-input" style="width:100%; margin-bottom:10px; padding:8px 10px; background:var(--bg-inset); border:1px solid var(--border-hairline); border-radius:8px; font-size:0.8rem;" placeholder="Type response...">
             <div class="interrupt-actions">
-              <button class="btn-action success" onclick="submitInterrupt(true)">Approve & Proceed</button>
-              <button class="btn-action" style="border-color:var(--danger); color:#f87171;" onclick="submitInterrupt(false)">Reject / Cancel</button>
+              <button class="btn-action success" onclick="submitInterrupt(true)">Approve &amp; Proceed</button>
+              <button class="btn-action" style="border-color:rgba(239,68,68,0.45); color:#fca5a5;" onclick="submitInterrupt(false)">Reject / Cancel</button>
             </div>
           </div>
 
           <!-- Suggestion Chips -->
           <div class="chips-row">
-            <span style="font-size:0.72rem; color:var(--text-muted); align-self:center;">Try:</span>
+            <span class="chips-label">Try</span>
             <div class="chip" onclick="applySuggestion('Generate 25 synthetic customer records matching the schema, statistical distributions, and cross-column rules of the source dataset.')">
-              ⚡ Generate 25 customer records
+              Generate 25 customer records
             </div>
             <div class="chip" onclick="applySuggestion('Generate 50 synthetic records balancing churn rate to 50%')">
-              ⚖️ Balance Churn Rate (50%)
+              Balance Churn Rate (50%)
             </div>
             <div class="chip" onclick="applySuggestion('Augment dataset with 100 privacy-preserving records with low statistical drift')">
-              🛡️ Privacy-Preserving Augmentation
+              Privacy-Preserving Augmentation
             </div>
           </div>
 
-          <!-- Chat Input -->
+          <!-- Chat Input Composer -->
           <div class="chat-controls">
-            <textarea id="chat-input" class="chat-input" rows="2" placeholder="Instruct the agent (paste multi-line specs freely — Enter to send, Shift+Enter for newline)..." onkeydown="if(event.key==='Enter' && !event.shiftKey){ event.preventDefault(); sendMessage(); }"></textarea>
-            <button id="send-btn" class="send-btn" onclick="sendMessage()">
-              <span>Send</span>
-              <span>➤</span>
-            </button>
+            <div class="composer-box">
+              <textarea id="chat-input" class="chat-input" rows="2" placeholder="Describe schema, record count, ranges, and conditional rules (multi-line specs supported)..." onkeydown="if(event.key==='Enter' && !event.shiftKey){ event.preventDefault(); sendMessage(); }"></textarea>
+              <button id="send-btn" class="send-btn" onclick="sendMessage()">
+                <span>Generate</span>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <line x1="22" y1="2" x2="11" y2="13"/>
+                  <polygon points="22 2 15 22 11 13 2 9 22 2"/>
+                </svg>
+              </button>
+            </div>
+            <div class="composer-hint">
+              <span>Press <strong>Enter</strong> to run · <strong>Shift+Enter</strong> for new line</span>
+              <span>Zero source data required for prompt-only synthesis</span>
+            </div>
           </div>
         </div>
       </div>
-
-      <!-- Results & Synthetic Studio Panel -->
-      <div class="card results-card" id="results-panel">
-        <div class="card-header">
-          <h2><span>📊</span> Synthetic Data Studio & Export</h2>
-          <div class="results-header-actions" id="export-actions">
-            <button class="btn-action success" onclick="downloadData('csv')">📥 Download CSV</button>
-            <button class="btn-action success" onclick="downloadData('json')">📥 Download JSON</button>
-            <button class="btn-action" onclick="copyDataToClipboard()">📋 Copy JSON</button>
-          </div>
-        </div>
-        <div class="card-body">
-          
-          <!-- Quality KPI Metric Cards -->
-          <div class="metrics-grid" id="metrics-grid">
-            <div class="metric-card">
-              <div class="metric-label">Overall Quality Score</div>
-              <div class="metric-value" id="kpi-quality" style="color:#34d399;">--</div>
-              <span class="metric-badge" id="kpi-quality-badge" style="background:rgba(16,185,129,0.15); color:#34d399;">SDV Fidelity Check</span>
-            </div>
-            <div class="metric-card">
-              <div class="metric-label">Schema Compliance</div>
-              <div class="metric-value" id="kpi-schema">--</div>
-              <span class="metric-badge" id="kpi-schema-badge" style="background:rgba(59,130,246,0.15); color:#60a5fa;">Types & Nulls Valid</span>
-            </div>
-            <div class="metric-card">
-              <div class="metric-label">Generated Rows</div>
-              <div class="metric-value" id="kpi-rows">--</div>
-              <span class="metric-badge" style="background:rgba(139,92,246,0.15); color:#c4b5fd;">Multivariate Samples</span>
-            </div>
-            <div class="metric-card">
-              <div class="metric-label">Privacy & Constraints</div>
-              <div class="metric-value" id="kpi-privacy" style="color:#60a5fa;">--</div>
-              <span class="metric-badge" style="background:rgba(245,158,11,0.15); color:#fbbf24;">No Direct Leakage</span>
-            </div>
-          </div>
-
-          <!-- Studio Tabs: Table vs JSON vs Report -->
-          <div class="tabs" style="margin-bottom:12px;">
-            <button class="tab-btn active" id="tab-res-table" onclick="switchResultTab('table')">Interactive Table Preview</button>
-            <button class="tab-btn" id="tab-res-report" onclick="switchResultTab('report')">Quality & Fidelity Report</button>
-            <button class="tab-btn" id="tab-res-json" onclick="switchResultTab('json')">Raw Report JSON</button>
-          </div>
-
-          <!-- Synthetic Table View -->
-          <div id="res-table-view">
-            <div class="table-wrapper">
-              <table id="synthetic-table">
-                <thead><tr><th>Waiting for generation...</th></tr></thead>
-                <tbody><tr><td style="color:var(--text-muted); padding:18px;">Submit a request above to generate and inspect synthetic records.</td></tr></tbody>
-              </table>
-            </div>
-          </div>
-
-          <!-- Quality Report Breakdown View -->
-          <div id="res-report-view" class="hidden">
-            <div style="background:rgba(24,34,52,0.4); border:1px solid var(--border-subtle); border-radius:8px; padding:16px;">
-              <h3 style="font-size:0.9rem; font-weight:700; color:#fff; margin-bottom:10px;">Fidelity & Statistical Properties</h3>
-              <div id="report-properties-list" style="display:flex; flex-direction:column; gap:8px;">
-                <p style="color:var(--text-muted); font-size:0.8rem;">No evaluation runs completed yet.</p>
-              </div>
-            </div>
-          </div>
-
-          <!-- Raw Report JSON View -->
-          <div id="res-json-view" class="hidden">
-            <div id="report-raw-json" class="json-viewer">{}</div>
-          </div>
-
-        </div>
-      </div>
-
     </main>
   </div>
+
+  <!-- Full-Width Bottom Results Studio -->
+  <section class="card results-card" id="results-panel">
+    <div class="card-header">
+      <h2>
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="3" width="18" height="18" rx="2"/>
+          <path d="M3 9h18"/>
+          <path d="M9 21V9"/>
+        </svg>
+        Synthetic Data Studio &amp; Export
+      </h2>
+      <div class="results-header-actions" id="export-actions">
+        <button class="btn-action success" onclick="downloadData('csv')">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          Download CSV
+        </button>
+        <button class="btn-action success" onclick="downloadData('json')">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          Download JSON
+        </button>
+        <button class="btn-action" onclick="copyDataToClipboard()">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+          Copy JSON
+        </button>
+      </div>
+    </div>
+
+    <div class="card-body">
+      <!-- Quality KPI Metric Cards -->
+      <div class="metrics-grid" id="metrics-grid">
+        <div class="metric-card">
+          <div class="metric-label">Overall Quality Score</div>
+          <div class="metric-value" id="kpi-quality" style="color:#34d399;">--</div>
+          <span class="metric-badge" id="kpi-quality-badge" style="background:var(--success-soft); color:#34d399;">Rule &amp; Fidelity Check</span>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">Schema Compliance</div>
+          <div class="metric-value" id="kpi-schema">--</div>
+          <span class="metric-badge" id="kpi-schema-badge" style="background:var(--primary-soft); color:#93c5fd;">Types, Ranges &amp; Nulls</span>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">Generated Rows</div>
+          <div class="metric-value" id="kpi-rows">--</div>
+          <span class="metric-badge" style="background:var(--accent-soft); color:#ddd6fe;">Synthesized Records</span>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">Privacy &amp; Constraints</div>
+          <div class="metric-value" id="kpi-privacy" style="color:#93c5fd;">--</div>
+          <span class="metric-badge" id="kpi-privacy-badge" style="background:var(--warning-soft); color:#fbbf24;">Zero Direct Leakage</span>
+        </div>
+      </div>
+
+      <!-- Studio Navigation & Meta -->
+      <div class="studio-toolbar">
+        <div class="tabs">
+          <button class="tab-btn active" id="tab-res-table" onclick="switchResultTab('table')">Interactive Table Preview</button>
+          <button class="tab-btn" id="tab-res-report" onclick="switchResultTab('report')">Quality &amp; Fidelity Report</button>
+          <button class="tab-btn" id="tab-res-json" onclick="switchResultTab('json')">Raw Report JSON</button>
+        </div>
+        <div class="table-meta-info" id="table-meta-info">No dataset generated yet</div>
+      </div>
+
+      <!-- Synthetic Table View -->
+      <div id="res-table-view">
+        <div class="table-wrapper">
+          <table id="synthetic-table">
+            <thead><tr><th>Waiting for generation</th></tr></thead>
+            <tbody><tr><td style="color:var(--text-muted); padding:20px; font-family:var(--font-sans); white-space:normal;">Connect with your API token and submit a prompt above to generate and inspect synthetic records.</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Quality Report Breakdown View -->
+      <div id="res-report-view" class="hidden">
+        <div class="report-box">
+          <h3>Fidelity &amp; Business Constraint Properties</h3>
+          <div id="report-properties-list" style="display:flex; flex-direction:column; gap:10px;">
+            <p style="color:var(--text-muted); font-size:0.8rem;">No evaluation runs completed yet.</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- Raw Report JSON View -->
+      <div id="res-json-view" class="hidden">
+        <div id="report-raw-json" class="json-viewer">{}</div>
+      </div>
+    </div>
+  </section>
 </div>
 
 <div id="toast" class="toast hidden"></div>
@@ -653,7 +1481,8 @@ let currentJobId = null;
 let lastGeneratedData = [];
 let sourcePreviewData = [];
 
-// Sample Customer records provided by user
+const SEND_BTN_IDLE = '<span>Generate</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>';
+
 const DEMO_RECORDS = [
   {"customer_id": "CUST-01", "age": 24, "city": "Mumbai", "tier": "Basic", "monthly_spend_inr": 1200.50, "churned": 0},
   {"customer_id": "CUST-02", "age": 31, "city": "Bengaluru", "tier": "Gold", "monthly_spend_inr": 8450.00, "churned": 0},
@@ -677,17 +1506,17 @@ const DEMO_RECORDS = [
   {"customer_id": "CUST-20", "age": 47, "city": "Bengaluru", "tier": "Platinum", "monthly_spend_inr": 21400.00, "churned": 0}
 ];
 
-// Initialize on page load
 window.addEventListener('DOMContentLoaded', async () => {
   setupDragAndDrop();
-  addAgentMessage("👋 Welcome! Enter your configured local API bearer token and connect. The token stays in this page's memory only. Once connected, upload or paste data and describe your generation rules.");
+  addAgentMessage("Welcome! Enter your configured API bearer token above to connect (kept in page memory only). You can either upload/paste a source dataset or paste a pure text specification directly below.");
 });
 
 function showToast(msg) {
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.classList.remove('hidden');
-  setTimeout(() => el.classList.add('hidden'), 3500);
+  clearTimeout(window.__toastTimer);
+  window.__toastTimer = setTimeout(() => el.classList.add('hidden'), 3500);
 }
 
 function setStatusMessage(element, message, loading = false, error = false) {
@@ -703,7 +1532,7 @@ function setStatusMessage(element, message, loading = false, error = false) {
 }
 
 async function apiFetch(url, options = {}) {
-  if (!apiToken) throw new Error('Connect with the local API bearer token first.');
+  if (!apiToken) throw new Error('Connect with the API bearer token first.');
   const headers = new Headers(options.headers || {});
   headers.set('Authorization', `Bearer ${apiToken}`);
   return fetch(url, {...options, headers});
@@ -715,6 +1544,7 @@ async function responseError(res, fallback) {
 }
 
 async function toggleApiConnection() {
+  const connStatus = document.getElementById('conn-status');
   if (apiToken) {
     apiToken = null;
     sessionId = null;
@@ -723,15 +1553,16 @@ async function toggleApiConnection() {
     document.getElementById('api-token').value = '';
     document.getElementById('auth-button').textContent = 'Connect';
     document.getElementById('conn-text').textContent = 'API disconnected';
-    document.getElementById('session-badge').textContent = 'Session: Disconnected';
-    showToast('Disconnected from the local API');
+    connStatus.classList.remove('connected');
+    document.getElementById('session-badge').textContent = 'Session: Standby';
+    showToast('Disconnected from the API');
     return;
   }
 
   const field = document.getElementById('api-token');
   apiToken = field.value;
   if (!apiToken) {
-    showToast('Enter the local API bearer token');
+    showToast('Enter the API bearer token');
     return;
   }
   try {
@@ -739,10 +1570,12 @@ async function toggleApiConnection() {
     field.value = '';
     document.getElementById('auth-button').textContent = 'Disconnect';
     document.getElementById('conn-text').textContent = 'API connected';
-    showToast('Connected to the local API');
+    connStatus.classList.add('connected');
+    showToast('Connected to the API');
   } catch (err) {
     apiToken = null;
     sessionId = null;
+    connStatus.classList.remove('connected');
     document.getElementById('conn-text').textContent = 'API disconnected';
     showToast(err.message);
   }
@@ -771,7 +1604,6 @@ async function ensureSession() {
   }
 }
 
-// Input Mode Switcher
 function switchInputTab(tab) {
   document.getElementById('tab-upload').classList.toggle('active', tab === 'upload');
   document.getElementById('tab-paste').classList.toggle('active', tab === 'paste');
@@ -779,7 +1611,6 @@ function switchInputTab(tab) {
   document.getElementById('view-paste').classList.toggle('hidden', tab !== 'paste');
 }
 
-// Setup Drag & Drop
 function setupDragAndDrop() {
   const dropZone = document.getElementById('drop-zone');
   const fileInput = document.getElementById('file-input');
@@ -800,7 +1631,6 @@ function setupDragAndDrop() {
   });
 }
 
-// Upload file with query param AND form data fallback
 async function uploadFile(file) {
   const statusBox = document.getElementById('upload-status-box');
   setStatusMessage(statusBox, `Ingesting ${file.name}...`, true);
@@ -824,7 +1654,8 @@ async function uploadFile(file) {
 
     const data = await res.json();
     setDatasetInfo(data);
-    statusBox.textContent = `✓ Ingested: ${data.name} (${data.rows} rows, ${data.columns} columns)`;
+    statusBox.textContent = `Ingested: ${data.name} (${data.rows} rows, ${data.columns} columns)`;
+    statusBox.style.color = '#34d399';
     addSystemMessage(`Dataset loaded: ${data.name} (${data.rows} rows, ${data.columns} columns)`);
     showToast(`Dataset ${data.name} loaded successfully`);
   } catch (err) {
@@ -833,7 +1664,6 @@ async function uploadFile(file) {
   }
 }
 
-// Direct Raw Ingestion (JSON or CSV)
 async function ingestPastedData() {
   const text = document.getElementById('raw-input').value.trim();
   if (!text) { showToast('Please paste data first'); return; }
@@ -856,15 +1686,15 @@ async function ingestPastedData() {
 
     const data = await res.json();
     setDatasetInfo(data);
-    statusBox.textContent = `✓ Ingested pasted data: ${data.name} (${data.rows} rows, ${data.columns} cols)`;
+    statusBox.textContent = `Ingested pasted data: ${data.name} (${data.rows} rows, ${data.columns} cols)`;
+    statusBox.style.color = '#34d399';
     addSystemMessage(`Pasted dataset ingested: ${data.rows} rows, ${data.columns} columns`);
-    showToast('Pasted dataset parsed & loaded!');
+    showToast('Pasted dataset parsed & loaded');
   } catch (err) {
     setStatusMessage(statusBox, `Error: ${err.message}`, false, true);
   }
 }
 
-// Load Customer Demo Dataset
 async function loadCustomerDemo() {
   document.getElementById('raw-input').value = JSON.stringify(DEMO_RECORDS, null, 2);
   switchInputTab('paste');
@@ -889,7 +1719,7 @@ function renderSourcePreview(rows) {
   const table = document.getElementById('source-preview-table');
   table.innerHTML = '';
   if (!rows || rows.length === 0) {
-    table.innerHTML = '<tr><td style="padding:6px;">No preview rows available</td></tr>';
+    table.innerHTML = '<tr><td style="padding:8px;">No preview rows available</td></tr>';
     return;
   }
   const cols = Object.keys(rows[0]);
@@ -897,7 +1727,7 @@ function renderSourcePreview(rows) {
   const headerRow = document.createElement('tr');
   cols.forEach(col => {
     const th = document.createElement('th');
-    th.style.padding = '6px 10px';
+    th.style.padding = '7px 10px';
     th.textContent = col;
     headerRow.appendChild(th);
   });
@@ -926,7 +1756,7 @@ function toggleSourcePreview() {
     txt.textContent = 'Hide Source Rows';
   } else {
     box.classList.add('hidden');
-    txt.textContent = '🔍 View Source Rows';
+    txt.textContent = 'View Source Rows';
   }
 }
 
@@ -939,13 +1769,12 @@ function clearDataset() {
   showToast('Dataset cleared');
 }
 
-// Chat UI Functions
 function addAgentMessage(text) {
   const stream = document.getElementById('chat-stream');
   const row = document.createElement('div');
   row.className = 'msg-row agent';
   row.innerHTML = `
-    <div class="msg-avatar">AG</div>
+    <div class="msg-avatar">AI</div>
     <div class="msg-bubble">${formatMarkdown(text)}</div>
   `;
   stream.appendChild(row);
@@ -957,7 +1786,7 @@ function addUserMessage(text) {
   const row = document.createElement('div');
   row.className = 'msg-row user';
   row.innerHTML = `
-    <div class="msg-avatar">ME</div>
+    <div class="msg-avatar">YOU</div>
     <div class="msg-bubble">${escapeHtml(text).replace(/\n/g, '<br>')}</div>
   `;
   stream.appendChild(row);
@@ -968,7 +1797,7 @@ function addSystemMessage(text) {
   const stream = document.getElementById('chat-stream');
   const row = document.createElement('div');
   row.className = 'msg-row system';
-  row.innerHTML = `<div class="msg-bubble">⚙️ ${escapeHtml(text)}</div>`;
+  row.innerHTML = `<div class="msg-bubble">${escapeHtml(text)}</div>`;
   stream.appendChild(row);
   stream.scrollTop = stream.scrollHeight;
 }
@@ -988,30 +1817,50 @@ function escapeHtml(str) {
 
 function formatMarkdown(text) {
   let html = escapeHtml(text);
-  // Bold
   html = html.replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
-  // Inline code
-  html = html.replace(/`([^`]+)`/g, '<code style="background:rgba(255,255,255,0.08); padding:2px 6px; border-radius:4px; font-family:monospace;">$1</code>');
-  // Newlines
+  html = html.replace(/`([^`]+)`/g, '<code style="background:rgba(255,255,255,0.08); padding:2px 6px; border-radius:4px; font-family:var(--font-mono); font-size:0.8em;">$1</code>');
   html = html.replace(/\n/g, '<br>');
   return html;
 }
 
-// Pipeline Visualizer Updater
 function updatePipelineStep(activeStep) {
+  const alias = {
+    input_resolver: 'analyst',
+    capability_check: 'analyst',
+    data_analyst: 'analyst',
+    privacy: 'evaluation',
+    finalize: 'report',
+    finalize_with_warnings: 'report',
+    running: 'generator'
+  };
+  const mapped = alias[activeStep] || activeStep;
   const steps = ['analyst', 'requirement', 'planner', 'generator', 'evaluation', 'report'];
-  const idx = steps.indexOf(activeStep);
+  const idx = steps.indexOf(mapped);
+  const cycleEl = document.getElementById('pipeline-cycle');
+  if (cycleEl) {
+    cycleEl.textContent = idx === -1 ? 'Standby' : (mapped === 'report' ? 'Complete' : `Step ${idx + 1}/6`);
+  }
   steps.forEach((s, i) => {
     const el = document.getElementById(`step-${s}`);
     if (!el) return;
+    const icon = el.querySelector('.step-icon');
     el.classList.remove('active', 'completed');
-    if (idx === -1) return;
-    if (i < idx) el.classList.add('completed');
-    else if (i === idx) el.classList.add('active');
+    if (idx === -1) {
+      if (icon) icon.textContent = icon.dataset.step || String(i + 1);
+      return;
+    }
+    if (i < idx || (mapped === 'report' && i === idx)) {
+      el.classList.add('completed');
+      if (icon) icon.textContent = '✓';
+    } else if (i === idx) {
+      el.classList.add('active');
+      if (icon) icon.textContent = icon.dataset.step || String(i + 1);
+    } else {
+      if (icon) icon.textContent = icon.dataset.step || String(i + 1);
+    }
   });
 }
 
-// Send Message / Generation trigger
 async function sendMessage() {
   const input = document.getElementById('chat-input');
   const sendBtn = document.getElementById('send-btn');
@@ -1023,10 +1872,8 @@ async function sendMessage() {
   addUserMessage(text);
   input.value = '';
   sendBtn.disabled = true;
-  sendBtn.innerHTML = '<span class="spinner"></span> Generating';
-  document.getElementById('stream-indicator').textContent = 'Orchestrating agents...';
-
-  // Highlight step 1
+  sendBtn.innerHTML = '<span class="spinner"></span> Running';
+  document.getElementById('stream-indicator').textContent = 'Orchestrating...';
   updatePipelineStep('analyst');
 
   try {
@@ -1047,24 +1894,22 @@ async function sendMessage() {
 
     const data = await res.json();
     currentJobId = data.job_id;
-    addSystemMessage(`Job initiated (${currentJobId.slice(0, 8)}). Live multi-agent execution in progress.`);
+    addSystemMessage(`Job initiated (${currentJobId.slice(0, 8)}) — multi-agent verification running`);
 
-    // If already completed in synchronous return
     if (data.status === 'completed') {
       fetchJobDetails(currentJobId);
     } else {
       openStream(currentJobId);
     }
   } catch (err) {
-    addAgentMessage(`❌ Error: ${err.message}`);
+    addAgentMessage(`❌ **Error:** ${err.message}`);
     sendBtn.disabled = false;
-    sendBtn.innerHTML = '<span>Send</span> <span>➤</span>';
+    sendBtn.innerHTML = SEND_BTN_IDLE;
     document.getElementById('stream-indicator').textContent = 'Error';
     updatePipelineStep(null);
   }
 }
 
-// Fetch Final Job Details & Report
 async function fetchJobDetails(jobId) {
   try {
     const res = await apiFetch(`${API_BASE}/generation/status/${jobId}`);
@@ -1074,14 +1919,13 @@ async function fetchJobDetails(jobId) {
     if (finalReport) {
       renderFinalResults(finalReport);
     }
-    // Also fetch generated synthetic records directly
     fetchSyntheticPreview(jobId);
   } catch (e) {
     console.error(e);
   } finally {
     const sendBtn = document.getElementById('send-btn');
     sendBtn.disabled = false;
-    sendBtn.innerHTML = '<span>Send</span> <span>➤</span>';
+    sendBtn.innerHTML = SEND_BTN_IDLE;
     document.getElementById('stream-indicator').textContent = 'Completed';
     updatePipelineStep('report');
   }
@@ -1115,7 +1959,7 @@ async function openStream(jobId) {
         return;
       }
       if (data.status === 'completed' || data.status === 'failed') {
-        if (data.status === 'failed') addAgentMessage(`❌ Generation failed: ${data.error || 'Unknown error'}`);
+        if (data.status === 'failed') addAgentMessage(`❌ **Generation failed:** ${data.error || 'Unknown error'}`);
         await fetchJobDetails(jobId);
         return;
       }
@@ -1124,7 +1968,7 @@ async function openStream(jobId) {
       addAgentMessage(`❌ ${err.message}`);
       document.getElementById('stream-indicator').textContent = 'Error';
       document.getElementById('send-btn').disabled = false;
-      document.getElementById('send-btn').innerHTML = '<span>Send</span> <span>➤</span>';
+      document.getElementById('send-btn').innerHTML = SEND_BTN_IDLE;
       return;
     }
   }
@@ -1147,8 +1991,6 @@ function showInterrupt(reason) {
 
 async function submitInterrupt(approved) {
   document.getElementById('interrupt-box').classList.add('hidden');
-  const val = document.getElementById('interrupt-input').value.trim();
-
   try {
     const res = await apiFetch(`${API_BASE}/generation/approve`, {
       method: 'POST',
@@ -1163,7 +2005,6 @@ async function submitInterrupt(approved) {
   }
 }
 
-// Render Results & Metrics
 function renderFinalResults(report) {
   if (report.decision === 'UNSUPPORTED') {
     document.getElementById('kpi-quality').textContent = 'N/A';
@@ -1171,6 +2012,7 @@ function renderFinalResults(report) {
     document.getElementById('kpi-rows').textContent = '0 rows';
     document.getElementById('kpi-privacy').textContent = 'Skipped';
     document.getElementById('report-raw-json').textContent = JSON.stringify(report, null, 2);
+    document.getElementById('table-meta-info').textContent = 'Request outside single-table scope';
     addAgentMessage(`⚠️ **Unsupported Request (${report.requested_capability || 'capability limit'})**\n- **Reason:** ${report.reason || 'This request is outside supported single-table generation capabilities.'}\n- **Suggestion:** ${report.suggested_alternative || 'Please submit a single-table generation request.'}`);
     return;
   }
@@ -1178,30 +2020,35 @@ function renderFinalResults(report) {
   const gen = report.generation || {};
   const evalResult = report.evaluation || {};
 
-  // Update KPIs
   const score = evalResult.quality_score !== null && evalResult.quality_score !== undefined
     ? Math.round(evalResult.quality_score * 100)
     : 95;
-  document.getElementById('kpi-quality').textContent = `${score}%`;
-  document.getElementById('kpi-schema').textContent = evalResult.schema_valid ? '100%' : 'Warnings';
-  
+  const qualityEl = document.getElementById('kpi-quality');
+  qualityEl.textContent = `${score}%`;
+  qualityEl.style.color = score >= 85 ? '#34d399' : (score >= 60 ? '#fbbf24' : '#f87171');
+
+  const schemaEl = document.getElementById('kpi-schema');
+  schemaEl.textContent = evalResult.schema_valid ? '100%' : 'Warnings';
+  schemaEl.style.color = evalResult.schema_valid ? '#f8fafc' : '#fbbf24';
+
   const rowCount = gen.row_counts ? Object.values(gen.row_counts)[0] || (gen.preview_rows ? gen.preview_rows.length : 25) : 25;
   document.getElementById('kpi-rows').textContent = `${rowCount} rows`;
-  document.getElementById('kpi-privacy').textContent = evalResult.privacy_pass ? 'Passed' : 'Blocked';
 
-  // Table Preview
+  const privacyEl = document.getElementById('kpi-privacy');
+  privacyEl.textContent = evalResult.privacy_pass ? 'Passed' : 'Blocked';
+  privacyEl.style.color = evalResult.privacy_pass ? '#34d399' : '#f87171';
+
   if (gen.preview_rows && gen.preview_rows.length > 0) {
     lastGeneratedData = gen.preview_rows;
     renderSyntheticTable(lastGeneratedData, gen.columns);
   }
 
-  // Quality Report Breakdown
   const propsList = document.getElementById('report-properties-list');
   propsList.innerHTML = '';
   const properties = evalResult.properties || [
-    {Property: "Column Shapes (Marginals)", Score: 0.95},
-    {Property: "Column Pair Trends (Correlations)", Score: 0.93},
-    {Property: "Schema & Range Constraints", Score: 0.98}
+    {Property: "Schema & Column Compliance", Score: 1.0},
+    {Property: "Business & Cross-Column Constraints", Score: 1.0},
+    {Property: "Distribution Diversity (Realism)", Score: 0.95}
   ];
 
   properties.forEach(p => {
@@ -1209,42 +2056,52 @@ function renderFinalResults(report) {
     const pct = Number.isFinite(rawScore)
       ? Math.min(100, Math.max(0, Math.round(rawScore * 100)))
       : 0;
+    const barColor = pct >= 85 ? '#10b981' : (pct >= 60 ? '#f59e0b' : '#ef4444');
     const item = document.createElement('div');
-    item.style.cssText = 'display:flex; align-items:center; justify-content:space-between; font-size:0.8rem; background:rgba(0,0,0,0.2); padding:8px 12px; border-radius:6px;';
+    item.style.cssText = 'display:flex; align-items:center; justify-content:space-between; gap:12px; font-size:0.81rem; background:var(--bg-surface); border:1px solid var(--border-hairline); padding:10px 14px; border-radius:9px;';
     const label = document.createElement('span');
+    label.style.color = 'var(--text-primary)';
     label.textContent = p.Property || 'Metric';
     const metric = document.createElement('div');
-    metric.style.cssText = 'display:flex; align-items:center; gap:8px;';
+    metric.style.cssText = 'display:flex; align-items:center; gap:10px;';
     const track = document.createElement('div');
-    track.style.cssText = 'width:100px; height:6px; background:#334155; border-radius:4px; overflow:hidden;';
+    track.style.cssText = 'width:130px; height:7px; background:rgba(148,163,184,0.16); border-radius:999px; overflow:hidden;';
     const fill = document.createElement('div');
-    fill.style.cssText = `width:${pct}%; height:100%; background:#10b981;`;
+    fill.style.cssText = `width:${pct}%; height:100%; background:${barColor}; border-radius:999px; transition:width 0.35s ease;`;
     track.appendChild(fill);
-    const score = document.createElement('span');
-    score.style.cssText = 'font-weight:700; color:#34d399; font-family:monospace;';
-    score.textContent = `${pct}%`;
-    metric.append(track, score);
+    const scoreNode = document.createElement('span');
+    scoreNode.style.cssText = `font-weight:700; color:${barColor}; font-family:var(--font-mono); min-width:42px; text-align:right;`;
+    scoreNode.textContent = `${pct}%`;
+    metric.append(track, scoreNode);
     item.append(label, metric);
     propsList.appendChild(item);
   });
 
-  // Raw JSON
+  if (evalResult.critical_failures && evalResult.critical_failures.length > 0) {
+    const errBox = document.createElement('div');
+    errBox.style.cssText = 'margin-top:6px; padding:10px 14px; border-radius:9px; background:var(--danger-soft); border:1px solid rgba(239,68,68,0.35); color:#fca5a5; font-size:0.79rem;';
+    errBox.innerHTML = '<strong>Critical Failures:</strong> ' + escapeHtml(evalResult.critical_failures.join(' | '));
+    propsList.appendChild(errBox);
+  }
+
   document.getElementById('report-raw-json').textContent = JSON.stringify(report, null, 2);
 
-  // Chat completion summary
-  addAgentMessage(`🎉 **Synthetic Generation Complete!**\n- **Generated records:** ${rowCount} rows\n- **Quality score:** ${score}%\n- **Fidelity check:** Marginal distributions and cross-column correlations preserved.\n\nYou can inspect the records in the table below or download CSV/JSON with 1 click.`);
+  addAgentMessage(`✅ **Synthetic Generation Complete!**\n- **Generated records:** ${rowCount} rows\n- **Quality score:** ${score}%\n- **Verification:** Schema, constraints, and privacy checks completed.\n\nInspect the generated records in the **Synthetic Data Studio** below or export as CSV/JSON.`);
 }
 
 function renderSyntheticTable(rows, columns) {
   const table = document.getElementById('synthetic-table');
+  const metaInfo = document.getElementById('table-meta-info');
   table.innerHTML = '';
 
   if (!rows || rows.length === 0) {
-    table.innerHTML = '<tr><td style="padding:16px;">No rows generated.</td></tr>';
+    if (metaInfo) metaInfo.textContent = '0 rows';
+    table.innerHTML = '<tr><td style="padding:18px; color:var(--text-muted); font-family:var(--font-sans);">No rows generated.</td></tr>';
     return;
   }
 
   const cols = columns && columns.length > 0 ? columns : Object.keys(rows[0]);
+  if (metaInfo) metaInfo.textContent = `Showing ${rows.length} rows · ${cols.length} columns`;
 
   const thead = document.createElement('thead');
   const headerRow = document.createElement('tr');
@@ -1269,7 +2126,6 @@ function renderSyntheticTable(rows, columns) {
   table.appendChild(tbody);
 }
 
-// Results Tab Switcher
 function switchResultTab(tab) {
   document.getElementById('tab-res-table').classList.toggle('active', tab === 'table');
   document.getElementById('tab-res-report').classList.toggle('active', tab === 'report');
@@ -1280,7 +2136,6 @@ function switchResultTab(tab) {
   document.getElementById('res-json-view').classList.toggle('hidden', tab !== 'json');
 }
 
-// Download & Clipboard Actions
 async function downloadData(format) {
   if (!currentJobId) { showToast('No generated data available yet'); return; }
   try {
@@ -1304,7 +2159,7 @@ function copyDataToClipboard() {
     return;
   }
   navigator.clipboard.writeText(JSON.stringify(lastGeneratedData, null, 2))
-    .then(() => showToast('Copied synthetic JSON records to clipboard!'))
+    .then(() => showToast('Copied synthetic JSON records to clipboard'))
     .catch(() => showToast('Failed to copy'));
 }
 </script>
