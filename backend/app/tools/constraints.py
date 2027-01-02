@@ -1040,7 +1040,7 @@ def extract_conditional_rules(
                 then_preds = _split_compound_predicates(t_str, columns, fc_map)
                 split_done = bool(when_preds and then_preds)
             if not split_done:
-                for m_comma in re.finditer(r",\s*", body):
+                for m_comma in re.finditer(r",\s+", body):
                     w_cand = body[:m_comma.start()].strip()
                     t_cand = body[m_comma.end():].strip()
                     w_p = _split_compound_predicates(w_cand, columns, fc_map)
@@ -1051,8 +1051,8 @@ def extract_conditional_rules(
                         break
 
         # Pattern 2: For <condition_or_enum>, <then>
-        elif re.match(r"^for\s+[^,]{1,80},\s*.+$", line, re.IGNORECASE):
-            m_for = re.match(r"^for\s+([^,]{1,80}),\s*(.+)$", line, re.IGNORECASE)
+        elif re.match(r"^for\s+.{1,80}?,\s+.+$", line, re.IGNORECASE):
+            m_for = re.match(r"^for\s+(.{1,80}?),\s+(.+)$", line, re.IGNORECASE)
             if m_for:
                 w_cand, t_cand = m_for.group(1).strip(), m_for.group(2).strip()
                 then_preds = _split_compound_predicates(t_cand, columns, fc_map)

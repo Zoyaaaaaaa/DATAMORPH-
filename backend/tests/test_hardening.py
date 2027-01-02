@@ -694,3 +694,25 @@ Business constraints:
     assert err is None
     assert df is not None
     assert (df["settlement_date"] >= df["claim_date"]).all()
+
+
+def test_comma_grouped_numbers_in_conditional_clauses():
+    prompt = """Generate 20 SaaS billing rows.
+Each record must contain:
+- invoice_id: format INV001, INV002
+- base_amount: Between $0.00 and $20,000.00
+- invoice_status: One of Paid, Pending
+- plan_tier: One of Free, Starter, Business, Enterprise
+Business constraints:
+- If base_amount >= $5,000.00 and invoice_status is Paid, plan_tier must be Business or Enterprise"""
+    cols, _ = extract_explicit_columns(prompt)
+    fc = extract_field_constraints(prompt, cols)
+    cond = extract_conditional_rules(prompt, cols, fc)
+    assert len(cond) == 1
+    assert cond[0]["when"] == [
+        {"column": "base_amount", "op": ">=", "value": 5000.0},
+        {"column": "invoice_status", "op": "==", "value": "Paid"},
+    ]
+    assert cond[0]["then"] == [
+        {"column": "plan_tier", "op": "in", "value": ["Business", "Enterprise"]}
+    ]
