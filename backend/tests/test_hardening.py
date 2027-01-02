@@ -716,3 +716,251 @@ Business constraints:
     assert cond[0]["then"] == [
         {"column": "plan_tier", "op": "in", "value": ["Business", "Enterprise"]}
     ]
+
+
+def test_contradictory_conditional_rule_routes_to_finalize_with_warnings(tmp_path, monkeypatch):
+    from app.agents.base import BaseAgent
+    from app.graph.workflow import build_graph_in_memory
+
+    monkeypatch.setattr(settings, "SYNTHETIC_DATA_DIR", tmp_path / "synth")
+
+    async def _fast_fallback(self, system_prompt, user_prompt, schema, fallback, state=None):
+        return fallback
+
+    monkeypatch.setattr(BaseAgent, "ainvoke_structured", _fast_fallback)
+
+    prompt = """Generate 15 cloud security incident telemetry records.
+Each record must contain:
+- incident_id: Unique identifier (format: INC001, INC002, etc.)
+- severity: One of Low, High
+- risk_score: Between 1 and 100
+Business constraints:
+- If severity is High, risk_score must be >= 80
+- If severity is High, risk_score must be <= 50
+- Generate exactly 15 records"""
+
+    graph = build_graph_in_memory()
+    state = GraphState(session_id="test-contradictory", user_request=prompt)
+    result = asyncio.run(graph.ainvoke(state, config={"configurable": {"thread_id": "test-contradictory"}}))
+
+    assert result["generation"].status == "failed"
+    assert result["evaluation"].decision == "fail"
+    assert result["final_report"]["decision"] == "fail"
+    assert result["nodes_executed"][-2:] == ["privacy", "finalize_with_warnings"]
+
+
+def test_different_trigger_conditional_rules_avoid_false_unsatisfiable(tmp_path, monkeypatch):
+    from app.agents.base import BaseAgent
+    from app.graph.workflow import build_graph_in_memory
+
+    monkeypatch.setattr(settings, "SYNTHETIC_DATA_DIR", tmp_path / "synth")
+
+    async def _fast_fallback(self, system_prompt, user_prompt, schema, fallback, state=None):
+        return fallback
+
+    monkeypatch.setattr(BaseAgent, "ainvoke_structured", _fast_fallback)
+
+    prompt = """Generate 40 cloud security incident telemetry records.
+Each record must contain:
+- incident_id: Unique identifier (format: INC001, INC002, etc.)
+- trace_uuid: Valid UUID
+- source_ip: Valid IPv4 address format
+- endpoint_url: Valid URL
+- owner_name: Full name
+- alert_email: Valid email address
+- region: One of us-east-1, us-west-2, eu-west-1, ap-south-1
+- severity: One of Low, Medium, High, Critical
+- action_taken: One of Logged, Throttled, Blocked, Escalated
+- risk_score: Between 1 and 100
+- response_minutes: Between 1 and 240
+- detected_date: Between 2025-01-01 and 2025-11-30
+- resolved_date: Between 2025-01-01 and 2025-12-31
+Business constraints:
+- incident_id and trace_uuid must be unique
+- resolved_date must be >= detected_date
+- For Critical severity, response_minutes must be <= 15
+- If severity is Low, action_taken must be Logged
+- If risk_score >= 85 and region is eu-west-1, action_taken cannot be Logged
+- No null values
+- Generate exactly 40 records"""
+
+    graph = build_graph_in_memory()
+    state = GraphState(session_id="test-security-case", user_request=prompt)
+    result = asyncio.run(graph.ainvoke(state, config={"configurable": {"thread_id": "test-security-case"}}))
+
+    assert result["generation"].status == "completed"
+    assert result["evaluation"].decision == "pass"
+    assert result["evaluation"].privacy_pass is True
+    assert result["final_report"]["decision"] == "pass"
+    df = pd.read_csv(f"{result['generation'].output_path}/synthetic.csv")
+    assert len(df) == 40
+    req = result["requirement"]
+    verdict = validate_synthetic_dataframe(
+        df=df,
+        target_rows=req.target_rows,
+        required_columns=req.required_columns,
+        field_constraints=req.field_constraints,
+        cross_column_rules=req.cross_column_rules,
+        conditional_rules=req.conditional_rules,
+    )
+    assert verdict["passed"] is True, verdict
+
+
+def test_dataset_backed_balance_pii_and_for_prefix_conditional_rule(tmp_path, monkeypatch):
+    from app.agents.base import BaseAgent
+    from app.graph.workflow import build_graph_in_memory
+
+    monkeypatch.setattr(settings, "SYNTHETIC_DATA_DIR", tmp_path / "synth")
+
+    async def _fast_fallback(self, system_prompt, user_prompt, schema, fallback, state=None):
+        return fallback
+
+    monkeypatch.setattr(BaseAgent, "ainvoke_structured", _fast_fallback)
+
+    src_rows = []
+    severities = ["Low", "Medium", "High", "Critical"]
+    regions = ["us-east-1", "us-west-2", "eu-west-1", "ap-south-1"]
+    actions = ["Logged", "Throttled", "Blocked", "Escalated"]
+    for i in range(40):
+        sev = severities[i % 4]
+        src_rows.append({
+            "incident_id": f"INC{i + 1:03d}",
+            "owner_name": f"Source Owner {i + 1}",
+            "alert_email": f"source_{i + 1}@corp.example",
+            "region": regions[i % 4],
+            "severity": sev,
+            "action_taken": "Logged" if sev == "Low" else actions[i % 4],
+            "risk_score": 20 + (i * 2) % 80,
+            "response_minutes": 10 if sev == "Critical" else 40 + (i % 60),
+            "detected_date": f"2025-0{(i % 9) + 1}-05",
+            "resolved_date": f"2025-0{(i % 9) + 1}-20",
+        })
+    src_path = tmp_path / "source_security.csv"
+    pd.DataFrame(src_rows).to_csv(src_path, index=False)
+
+    followup_prompt = """Using the uploaded cloud security dataset, generate 48 balanced synthetic records across severity.
+Business constraints:
+- incident_id must be unique
+- resolved_date must be >= detected_date
+- For Critical severity, response_minutes must be <= 15
+- If severity is Low, action_taken must be Logged
+- If risk_score >= 85 and region is eu-west-1, action_taken cannot be Logged
+- No null values
+- Generate exactly 48 records"""
+
+    graph = build_graph_in_memory()
+    state = GraphState(
+        session_id="test-followup-balance",
+        user_request=followup_prompt,
+        dataset_path=str(src_path),
+    )
+    result = asyncio.run(graph.ainvoke(state, config={"configurable": {"thread_id": "test-followup-balance"}}))
+
+    assert result["generation"].status == "completed"
+    assert result["evaluation"].decision == "pass"
+    assert result["evaluation"].privacy_pass is True
+    assert result["evaluation"].privacy_evaluation["exact_row_overlap_count"] == 0
+    assert result["evaluation"].privacy_evaluation["source_identifier_overlap_columns"] == []
+    cond_rules = result["requirement"].conditional_rules
+    assert any(
+        r["when"] == [{"column": "severity", "op": "==", "value": "Critical"}]
+        for r in cond_rules
+    )
+    df = pd.read_csv(f"{result['generation'].output_path}/synthetic.csv")
+    assert len(df) == 48
+    assert df["severity"].value_counts().min() >= 10
+    assert not (set(df["alert_email"]) & set(pd.read_csv(src_path)["alert_email"]))
+
+
+def test_logistics_customs_domain_and_validation_reject(tmp_path, monkeypatch):
+    from app.agents.base import BaseAgent
+    from app.graph.workflow import build_graph_in_memory
+
+    monkeypatch.setattr(settings, "SYNTHETIC_DATA_DIR", tmp_path / "synth")
+
+    async def _fast_fallback(self, system_prompt, user_prompt, schema, fallback, state=None):
+        return fallback
+
+    monkeypatch.setattr(BaseAgent, "ainvoke_structured", _fast_fallback)
+
+    prompt = """Generate 35 global logistics and customs freight shipment records.
+Each record must contain:
+- shipment_id: Unique identifier (format: SHP001, SHP002, etc.)
+- exporter_name: Company name
+- contact_email: Valid email address
+- transport_mode: One of Air, Sea, Rail, Road
+- hazmat: One of Yes, No
+- customs_hold: One of Cleared, Inspection, Held
+- net_weight_kg: Between 100 and 25000
+- gross_weight_kg: Between 120 and 28000
+- declared_value: Between $500 and $150000
+- arrival_date: Between 2025-02-01 and 2025-10-31
+- clearance_date: Between 2025-02-01 and 2025-12-15
+Business constraints:
+- shipment_id must be unique
+- gross_weight_kg must be >= net_weight_kg
+- clearance_date must be >= arrival_date
+- If transport_mode is Air, net_weight_kg must be <= 5000
+- If hazmat is Yes and transport_mode is Air, customs_hold cannot be Cleared
+- If declared_value >= $100000, customs_hold must be Inspection or Held
+- No null values
+- Generate exactly 35 records"""
+
+    graph = build_graph_in_memory()
+    state = GraphState(session_id="test-logistics-case", user_request=prompt)
+    result = asyncio.run(graph.ainvoke(state, config={"configurable": {"thread_id": "test-logistics-case"}}))
+
+    assert result["generation"].status == "completed"
+    assert result["evaluation"].decision == "pass"
+    df = pd.read_csv(f"{result['generation'].output_path}/synthetic.csv")
+    assert len(df) == 35
+    assert (df["gross_weight_kg"] >= df["net_weight_kg"]).all()
+    assert (df["clearance_date"] >= df["arrival_date"]).all()
+
+    bad_df = df.head(3).copy()
+    bad_df.loc[0, "gross_weight_kg"] = float(bad_df.loc[0, "net_weight_kg"]) - 25.0
+    bad_df.loc[1, "transport_mode"] = "Air"
+    bad_df.loc[1, "hazmat"] = "Yes"
+    bad_df.loc[1, "customs_hold"] = "Cleared"
+    bad_df.loc[2, "declared_value"] = 125000.0
+    bad_df.loc[2, "customs_hold"] = "Cleared"
+
+    monkeypatch.setattr(settings, "API_ACCESS_TOKEN", "test-secret")
+    monkeypatch.setattr(settings, "UPLOAD_DIR", tmp_path / "uploads")
+    datasets._datasets.clear()
+    sessions._sessions.clear()
+
+    api = FastAPI()
+    api.include_router(sessions_router)
+    api.include_router(datasets.router)
+    api.include_router(validation_router)
+    client = TestClient(api)
+    headers = {"Authorization": "Bearer test-secret"}
+    sess = client.post("/sessions", headers=headers, json={"title": "logistics-val"}).json()
+    up = client.post(
+        "/datasets/paste",
+        headers=headers,
+        json={"session_id": sess["id"], "name": "bad_logistics.json", "content": bad_df.to_json(orient="records")},
+    ).json()
+
+    req = result["requirement"]
+    val_resp = client.post(
+        "/validation/start",
+        headers=headers,
+        json={
+            "dataset_id": up["dataset_id"],
+            "constraints": {
+                "required_columns": req.required_columns,
+                "field_constraints": req.field_constraints,
+                "cross_column_rules": req.cross_column_rules,
+                "conditional_rules": req.conditional_rules,
+            },
+        },
+    )
+    assert val_resp.status_code == 200
+    body = val_resp.json()
+    assert body["decision"] == "REJECT"
+    v_types = {v["violation_type"] for v in body["violations"]}
+    assert "cross_column_violation" in v_types
+    assert "conditional_rule_violation" in v_types
+

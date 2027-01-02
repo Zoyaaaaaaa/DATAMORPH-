@@ -90,8 +90,22 @@ class RequirementAgent(BaseAgent):
         try:
             parsed_field_constraints = extract_field_constraints(state.user_request, cols)
             parsed_cross_rules = extract_cross_column_rules(state.user_request, cols)
+            cond_fc_hints: Dict[str, Dict[str, Any]] = {
+                k: dict(v) for k, v in parsed_field_constraints.items()
+            }
+            if state.dataset_profile and state.dataset_profile.distributions:
+                for d_col, d_info in state.dataset_profile.distributions.items():
+                    if (
+                        isinstance(d_info, dict)
+                        and d_info.get("type") == "categorical"
+                        and int(d_info.get("unique") or 0) <= 15
+                        and isinstance(d_info.get("top"), dict)
+                        and d_info["top"]
+                        and not cond_fc_hints.get(d_col, {}).get("allowed_values")
+                    ):
+                        cond_fc_hints.setdefault(d_col, {})["allowed_values"] = list(d_info["top"].keys())
             parsed_conditional_rules = extract_conditional_rules(
-                state.user_request, cols, parsed_field_constraints
+                state.user_request, cols, cond_fc_hints
             )
             parsed_paired_deps = extract_paired_dependencies(state.user_request, cols)
         except AmbiguousConstraintError as exc:
@@ -180,8 +194,11 @@ class RequirementAgent(BaseAgent):
                 req.cross_column_rules = existing
 
             # Extract conditional rules against the final merged field_constraints as well
+            merged_cond_fc = dict(cond_fc_hints)
+            for k, v in (req.field_constraints or {}).items():
+                merged_cond_fc.setdefault(k, {}).update(v)
             final_cond_rules = extract_conditional_rules(
-                state.user_request, cols, req.field_constraints or parsed_field_constraints
+                state.user_request, cols, merged_cond_fc or parsed_field_constraints
             )
             if final_cond_rules or parsed_conditional_rules:
                 existing_cond = list(req.conditional_rules or [])

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -181,13 +182,31 @@ class GenerationAgent(BaseAgent):
 
         req_lower = (state.user_request or "").lower()
 
-        # Balance classes if requested
+        # Balance classes if requested (binary and multi-class target columns)
         if (state.requirement and state.requirement.operation == "balance") or "balanc" in req_lower:
+            target_cols: list[str] = []
+            # Prefer columns explicitly named near 'balanc' or in prompt
             for col in synthetic.columns:
-                if col.lower() in ("churned", "churn", "is_churned", "status", "label", "target"):
-                    unique_vals = df[col].dropna().unique()
-                    if len(unique_vals) == 2:
-                        synthetic[col] = rng.choice(unique_vals, size=target_rows, p=[0.5, 0.5])
+                col_l = col.lower()
+                if "id" in col_l:
+                    continue
+                if re.search(rf"\b(?:{re.escape(col_l)}|{re.escape(col_l.replace('_', ' '))})\b", req_lower):
+                    n_uniq = df[col].dropna().nunique()
+                    if 2 <= n_uniq <= 10:
+                        target_cols.append(col)
+            if not target_cols:
+                for col in synthetic.columns:
+                    col_l = col.lower()
+                    if col_l in ("churned", "churn", "is_churned", "status", "invoice_status", "plan_tier", "tier", "label", "target"):
+                        n_uniq = df[col].dropna().nunique()
+                        if 2 <= n_uniq <= 10:
+                            target_cols.append(col)
+            fc_lookup = state.requirement.field_constraints if state.requirement else {}
+            for col in target_cols:
+                allowed = (fc_lookup.get(col) or {}).get("allowed_values")
+                pool = list(allowed) if allowed else list(df[col].dropna().unique())
+                if len(pool) >= 2:
+                    synthetic[col] = rng.choice(pool, size=target_rows)
 
         # Multivariate jitter on continuous numeric columns while respecting types
         for col in df.columns:
@@ -213,6 +232,46 @@ class GenerationAgent(BaseAgent):
                 prefix = col.upper().replace("_ID", "").replace("ID", "") or "ID"
                 synthetic[col] = [f"{prefix}-{i+1:04d}" for i in range(target_rows)]
 
+        # Replace sensitive source identifiers with non-overlapping synthetic equivalents
+        from app.tools.profiling import local_detect_sensitive_columns
+        sensitive_cols = local_detect_sensitive_columns(dataset_path).get("sensitive_columns") or []
+        fc_map_local = state.requirement.field_constraints if state.requirement else {}
+        for col in sensitive_cols:
+            if col not in synthetic.columns:
+                continue
+            col_l = col.lower()
+            fc_col = fc_map_local.get(col) or {}
+            if fc_col.get("id_prefix") or fc_col.get("allowed_values"):
+                continue
+            src_set = {str(v).strip().casefold() for v in df[col].dropna().tolist()}
+            if "email" in col_l:
+                synthetic[col] = [f"synth_{i+1}_{uuid.uuid4().hex[:6]}@synthetic.test" for i in range(target_rows)]
+            elif "phone" in col_l or "mobile" in col_l or col_l == "tel":
+                vals = []
+                for _ in range(target_rows):
+                    cand = str(int(rng.integers(2000000000, 9999999999, dtype=np.int64)))
+                    while cand.casefold() in src_set:
+                        cand = str(int(rng.integers(2000000000, 9999999999, dtype=np.int64)))
+                    vals.append(cand)
+                synthetic[col] = vals
+            elif "address" in col_l or "street" in col_l:
+                streets = ["Maple", "Cedar", "Pine", "Birch", "Willow", "Meadow", "Harbor", "Summit"]
+                suffixes = ["Way", "Ct", "Pl", "Ter", "Cir"]
+                synthetic[col] = [
+                    f"{int(rng.integers(1000, 9999))} {rng.choice(streets)} {rng.choice(suffixes)} #{i+1}"
+                    for i in range(target_rows)
+                ]
+            elif "name" in col_l or "company" in col_l or "merchant" in col_l:
+                prefixes = ["Apex", "Nova", "Vertex", "Lumen", "Orion", "Strata", "Verve", "Solis"]
+                roots = ["Labs", "Works", "Corp", "Group", "Systems", "Partners", "Tech", "Ventures"]
+                vals = []
+                for i in range(target_rows):
+                    cand = f"{rng.choice(prefixes)} {rng.choice(roots)} {i+1}"
+                    while cand.casefold() in src_set:
+                        cand = f"{rng.choice(prefixes)} {rng.choice(roots)} {uuid.uuid4().hex[:4]}"
+                    vals.append(cand)
+                synthetic[col] = vals
+
         # Respect cross-column relationships (e.g. Tier vs Monthly Spend)
         cols_lower = [c.lower() for c in synthetic.columns]
         if "tier" in cols_lower and any("spend" in c for c in cols_lower):
@@ -230,10 +289,15 @@ class GenerationAgent(BaseAgent):
                 new_spends.append(round(float(rng.uniform(low, high)), 2))
             synthetic[spend_col] = new_spends
 
-        # Enforce any parsed field-level and conditional business constraints
+        # Enforce any parsed field-level, cross-column, and conditional business constraints
         field_constraints = state.requirement.field_constraints if state.requirement else {}
         if field_constraints:
             synthetic = GenerationAgent._apply_constraints_to_df(synthetic, field_constraints, rng)
+        cross_rules = state.requirement.cross_column_rules if state.requirement else []
+        if cross_rules:
+            synthetic = GenerationAgent._enforce_cross_column_rules(
+                synthetic, cross_rules, field_constraints, rng
+            )
         conditional_rules = state.requirement.conditional_rules if state.requirement else []
         if conditional_rules:
             synthetic = GenerationAgent._enforce_conditional_rules(
@@ -253,6 +317,136 @@ class GenerationAgent(BaseAgent):
             tables=["synthetic"],
             row_counts={"synthetic": int(len(synthetic))},
         )
+
+    @staticmethod
+    def _enforce_cross_column_rules(
+        df: pd.DataFrame,
+        cross_rules: List[Dict[str, str]],
+        fc_map: Dict[str, Dict[str, Any]],
+        rng: np.random.Generator,
+    ) -> pd.DataFrame:
+        """Enforce cross-column date and numeric ordering rules on a DataFrame."""
+        target_rows = len(df)
+        for rule in cross_rules:
+            left = rule.get("left")
+            right = rule.get("right")
+            op = rule.get("op", ">")
+            if not left or not right or left not in df.columns or right not in df.columns:
+                continue
+
+            l_dt = pd.to_datetime(df[left], errors="coerce")
+            r_dt = pd.to_datetime(df[right], errors="coerce")
+            is_date_pair = (
+                ("date" in left.lower() or "date" in right.lower() or "time" in left.lower() or "time" in right.lower())
+                and not l_dt.isna().any()
+                and not r_dt.isna().any()
+            )
+            if is_date_pair:
+                left_fc = fc_map.get(left, {})
+                right_fc = fc_map.get(right, {})
+                left_min = pd.to_datetime(left_fc.get("date_min", "1970-01-01"))
+                left_max = pd.to_datetime(left_fc.get("date_max", "2099-12-31"))
+                right_min = pd.to_datetime(right_fc.get("date_min", "1970-01-01"))
+                right_max = pd.to_datetime(right_fc.get("date_max", "2099-12-31"))
+
+                if op == "min_years_after":
+                    years_req = int(rule.get("years", 18))
+                    new_right_dates: List[str] = []
+                    for ld, rd in zip(l_dt, r_dt):
+                        cutoff = (
+                            ld.replace(year=ld.year - years_req, day=28)
+                            if (ld.month == 2 and ld.day == 29)
+                            else ld.replace(year=ld.year - years_req)
+                        )
+                        if rd <= cutoff:
+                            new_right_dates.append(rd.strftime("%Y-%m-%d"))
+                        else:
+                            upper = min(right_max, cutoff)
+                            if right_min <= upper:
+                                span = max(int((upper - right_min).days), 0)
+                                off = int(rng.integers(0, span + 1))
+                                new_right_dates.append((right_min + pd.Timedelta(days=off)).strftime("%Y-%m-%d"))
+                            else:
+                                new_right_dates.append(cutoff.strftime("%Y-%m-%d"))
+                    df[right] = new_right_dates
+                    continue
+
+                force_nights = "nights" in df.columns or "nights" in fc_map
+                if force_nights:
+                    if "nights" in df.columns:
+                        nights = np.maximum(pd.to_numeric(df["nights"], errors="coerce").fillna(1).astype(int).values, 1 if op == ">" else 0)
+                    else:
+                        nights_fc = fc_map.get("nights", {})
+                        n_min = max(int(nights_fc.get("min", 1)), 1 if op == ">" else 0)
+                        n_max = max(int(nights_fc.get("max", 14)), n_min)
+                        nights = rng.integers(n_min, n_max + 1, size=target_rows)
+
+                new_left_dates: List[str] = []
+                new_right_dates: List[str] = []
+                for idx_row, (ld, rd) in enumerate(zip(l_dt, r_dt)):
+                    already_valid = (
+                        (op == ">" and ld > rd)
+                        or (op == ">=" and ld >= rd)
+                        or (op == "<" and ld < rd)
+                        or (op == "<=" and ld <= rd)
+                    )
+                    if already_valid and not force_nights:
+                        new_left_dates.append(ld.strftime("%Y-%m-%d"))
+                        new_right_dates.append(rd.strftime("%Y-%m-%d"))
+                        continue
+
+                    n_step = int(nights[idx_row]) if force_nights else int(rng.integers(1, 15))
+                    if op in (">", ">="):
+                        step = max(n_step, 1 if op == ">" else 0)
+                        if op == ">" and rd >= left_max and right_min < left_max:
+                            rd = max(right_min, left_max - pd.Timedelta(days=1))
+                        cand = rd + pd.Timedelta(days=step)
+                        cand = min(max(cand, left_min), left_max)
+                        if op == ">" and cand <= rd and rd < left_max:
+                            cand = rd + pd.Timedelta(days=1)
+                    else:
+                        min_gap = 1 if op == "<" else 0
+                        upper = min(left_max, rd - pd.Timedelta(days=min_gap))
+                        if left_min <= upper:
+                            span = max(int((upper - left_min).days), 0)
+                            off = int(rng.integers(0, span + 1))
+                            cand = left_min + pd.Timedelta(days=off)
+                        else:
+                            cand = rd - pd.Timedelta(days=min_gap)
+                            cand = min(max(cand, left_min), left_max)
+                    new_left_dates.append(cand.strftime("%Y-%m-%d"))
+                    new_right_dates.append(rd.strftime("%Y-%m-%d"))
+
+                df[left] = new_left_dates
+                df[right] = new_right_dates
+            else:
+                l_num = pd.to_numeric(df[left], errors="coerce")
+                r_num = pd.to_numeric(df[right], errors="coerce")
+                if not l_num.isna().any() and not r_num.isna().any():
+                    left_fc = fc_map.get(left, {})
+                    is_int_l = left_fc.get("is_int", pd.api.types.is_integer_dtype(df[left]))
+                    lo_b = left_fc.get("min")
+                    hi_b = left_fc.get("max")
+                    adjusted = []
+                    for lv, rv in zip(l_num, r_num):
+                        val = float(lv)
+                        rval = float(rv)
+                        delta = 1.0 if is_int_l else max(abs(rval) * 0.05, 0.01)
+                        if op == ">" and val <= rval:
+                            val = rval + delta
+                        elif op == ">=" and val < rval:
+                            val = rval
+                        elif op == "<" and val >= rval:
+                            val = rval - delta
+                        elif op == "<=" and val > rval:
+                            val = rval
+                        if lo_b is not None:
+                            val = max(val, float(lo_b))
+                        if hi_b is not None:
+                            val = min(val, float(hi_b))
+                        adjusted.append(int(round(val)) if is_int_l else round(val, 2))
+                    df[left] = adjusted
+        return df
 
     @staticmethod
     def _sample_dates(rng: np.random.Generator, date_min: str, date_max: str, count: int) -> list[str]:
@@ -277,6 +471,28 @@ class GenerationAgent(BaseAgent):
                 df[col] = [f"{fc['id_prefix']}{i+1:0{width}d}" for i in range(n)]
             elif fc.get("allowed_values"):
                 df[col] = rng.choice(fc["allowed_values"], size=n)
+            elif fc.get("digit_length"):
+                n_dig = int(fc["digit_length"])
+                lo_d = 2 * (10 ** (n_dig - 1)) if n_dig >= 10 else (10 ** (n_dig - 1) if n_dig > 1 else 0)
+                hi_d = (10 ** n_dig) - 1
+                vals = rng.integers(lo_d, hi_d + 1, size=n, dtype=np.int64)
+                df[col] = [str(int(v)) for v in vals]
+            elif fc.get("alpha_length"):
+                n_alpha = int(fc["alpha_length"])
+                case_mode = fc.get("alpha_case", "upper")
+                alphabet = list(
+                    "abcdefghijklmnopqrstuvwxyz" if case_mode == "lower"
+                    else ("ABCDEFGHIJKLMNOPQRSTUVWXYZ" if case_mode == "upper" else "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+                )
+                df[col] = ["".join(rng.choice(alphabet, size=n_alpha)) for _ in range(n)]
+            elif fc.get("format_type") == "email":
+                df[col] = [f"synth_{i+1}_{uuid.uuid4().hex[:6]}@synthetic.test" for i in range(n)]
+            elif fc.get("format_type") == "ipv4":
+                df[col] = GenerationAgent._sample_ipv4(rng, n)
+            elif fc.get("format_type") == "uuid":
+                df[col] = GenerationAgent._sample_uuid(rng, n)
+            elif fc.get("format_type") == "url":
+                df[col] = [f"https://example-{i+1}.com" for i in range(n)]
             elif fc.get("date_min") and fc.get("date_max"):
                 df[col] = GenerationAgent._sample_dates(rng, fc["date_min"], fc["date_max"], n)
             elif "min" in fc or "max" in fc:
@@ -480,11 +696,30 @@ class GenerationAgent(BaseAgent):
         if not active_rules:
             return df
 
+        def _negate_pred(pred: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
+            col_n = pred["column"]
+            op = pred.get("op")
+            val = pred.get("value")
+            neg_map = {
+                "==": "!=",
+                "!=": "==",
+                "in": "not_in",
+                "not_in": "in",
+                ">=": "<",
+                ">": "<=",
+                "<=": ">",
+                "<": ">=",
+            }
+            if op in neg_map:
+                return [{"column": col_n, "op": neg_map[op], "value": val}]
+            return None
+
         max_passes = max(8, len(active_rules) * 3)
         for _ in range(max_passes):
             changed_any = False
             for idx in df.index:
                 grouped_then: Dict[str, List[Dict[str, Any]]] = {}
+                grouped_rules: Dict[str, List[Dict[str, Any]]] = {}
                 for rule in active_rules:
                     when_ok = all(
                         evaluate_scalar_predicate(df.at[idx, p["column"]], p)
@@ -494,20 +729,79 @@ class GenerationAgent(BaseAgent):
                         continue
                     for t_pred in rule["then"]:
                         grouped_then.setdefault(t_pred["column"], []).append(t_pred)
+                        grouped_rules.setdefault(t_pred["column"], []).append(rule)
 
+                row_restarted = False
                 for target_col, preds in grouped_then.items():
                     cur_val = df.at[idx, target_col]
                     if all(evaluate_scalar_predicate(cur_val, p) for p in preds):
                         continue
-                    new_val = GenerationAgent._sample_value_for_predicates(
-                        target_col,
-                        preds,
-                        fc_map.get(target_col, {}),
-                        rng,
-                        df[target_col],
-                    )
+                    try:
+                        new_val = GenerationAgent._sample_value_for_predicates(
+                            target_col,
+                            preds,
+                            fc_map.get(target_col, {}),
+                            rng,
+                            df[target_col],
+                        )
+                    except ValueError:
+                        matched = grouped_rules.get(target_col, [])
+                        # Deduplicate rules preserving order
+                        unique_rules = []
+                        seen_sigs = set()
+                        for mr in matched:
+                            sig = tuple(
+                                (p["column"], p["op"], json.dumps(p["value"], sort_keys=True, default=str))
+                                for p in mr["when"]
+                            )
+                            if sig not in seen_sigs:
+                                seen_sigs.add(sig)
+                                unique_rules.append((sig, mr))
+                        # Identical triggers with conflicting consequences are genuinely unsatisfiable
+                        if len(unique_rules) < 2:
+                            raise
+                        shared_preds = set.intersection(*(set(sig) for sig, _ in unique_rules))
+                        resolved = False
+                        # Prefer falsifying non-shared antecedent predicates on larger/numeric domains first
+                        candidates = []
+                        for sig, mr in reversed(unique_rules):
+                            for wp in mr["when"]:
+                                w_sig = (wp["column"], wp["op"], json.dumps(wp["value"], sort_keys=True, default=str))
+                                if w_sig in shared_preds:
+                                    continue
+                                w_fc = fc_map.get(wp["column"], {})
+                                is_cat_like = bool(w_fc.get("allowed_values"))
+                                candidates.append((1 if is_cat_like else 0, wp))
+                        candidates.sort(key=lambda item: item[0])
+                        for _, wp in candidates:
+                            neg_preds = _negate_pred(wp)
+                            if not neg_preds:
+                                continue
+                            w_col = wp["column"]
+                            extra_then = grouped_then.get(w_col, [])
+                            try:
+                                alt_val = GenerationAgent._sample_value_for_predicates(
+                                    w_col,
+                                    neg_preds + extra_then,
+                                    fc_map.get(w_col, {}),
+                                    rng,
+                                    df[w_col],
+                                )
+                                df.at[idx, w_col] = alt_val
+                                changed_any = True
+                                resolved = True
+                                row_restarted = True
+                                break
+                            except ValueError:
+                                continue
+                        if not resolved:
+                            raise
+                        break
                     df.at[idx, target_col] = new_val
                     changed_any = True
+
+                if row_restarted:
+                    continue
 
             if not changed_any:
                 break
@@ -922,125 +1216,8 @@ class GenerationAgent(BaseAgent):
             df[child_col] = aligned_vals
 
         # 4. Enforce cross-column ordering rules (dates and numerics, any domain)
-        for rule in cross_rules:
-            left = rule.get("left")
-            right = rule.get("right")
-            op = rule.get("op", ">")
-            if not left or not right or left not in df.columns or right not in df.columns:
-                continue
-
-            l_dt = pd.to_datetime(df[left], errors="coerce")
-            r_dt = pd.to_datetime(df[right], errors="coerce")
-            is_date_pair = (
-                ("date" in left.lower() or "date" in right.lower() or "time" in left.lower() or "time" in right.lower())
-                and not l_dt.isna().any()
-                and not r_dt.isna().any()
-            )
-            if is_date_pair:
-                left_fc = fc_map.get(left, {})
-                right_fc = fc_map.get(right, {})
-                left_min = pd.to_datetime(left_fc.get("date_min", "1970-01-01"))
-                left_max = pd.to_datetime(left_fc.get("date_max", "2099-12-31"))
-                right_min = pd.to_datetime(right_fc.get("date_min", "1970-01-01"))
-                right_max = pd.to_datetime(right_fc.get("date_max", "2099-12-31"))
-
-                if op == "min_years_after":
-                    years_req = int(rule.get("years", 18))
-                    new_right_dates: List[str] = []
-                    for ld, rd in zip(l_dt, r_dt):
-                        cutoff = (
-                            ld.replace(year=ld.year - years_req, day=28)
-                            if (ld.month == 2 and ld.day == 29)
-                            else ld.replace(year=ld.year - years_req)
-                        )
-                        if rd <= cutoff:
-                            new_right_dates.append(rd.strftime("%Y-%m-%d"))
-                        else:
-                            upper = min(right_max, cutoff)
-                            if right_min <= upper:
-                                span = max(int((upper - right_min).days), 0)
-                                off = int(rng.integers(0, span + 1))
-                                new_right_dates.append((right_min + pd.Timedelta(days=off)).strftime("%Y-%m-%d"))
-                            else:
-                                new_right_dates.append(cutoff.strftime("%Y-%m-%d"))
-                    df[right] = new_right_dates
-                    continue
-
-                force_nights = "nights" in df.columns or "nights" in fc_map
-                if force_nights:
-                    if "nights" in df.columns:
-                        nights = np.maximum(pd.to_numeric(df["nights"], errors="coerce").fillna(1).astype(int).values, 1 if op == ">" else 0)
-                    else:
-                        nights_fc = fc_map.get("nights", {})
-                        n_min = max(int(nights_fc.get("min", 1)), 1 if op == ">" else 0)
-                        n_max = max(int(nights_fc.get("max", 14)), n_min)
-                        nights = rng.integers(n_min, n_max + 1, size=target_rows)
-
-                new_left_dates: List[str] = []
-                new_right_dates: List[str] = []
-                for idx_row, (ld, rd) in enumerate(zip(l_dt, r_dt)):
-                    already_valid = (
-                        (op == ">" and ld > rd)
-                        or (op == ">=" and ld >= rd)
-                        or (op == "<" and ld < rd)
-                        or (op == "<=" and ld <= rd)
-                    )
-                    if already_valid and not force_nights:
-                        new_left_dates.append(ld.strftime("%Y-%m-%d"))
-                        new_right_dates.append(rd.strftime("%Y-%m-%d"))
-                        continue
-
-                    n_step = int(nights[idx_row]) if force_nights else int(rng.integers(1, 15))
-                    if op in (">", ">="):
-                        step = max(n_step, 1 if op == ">" else 0)
-                        if op == ">" and rd >= left_max and right_min < left_max:
-                            rd = max(right_min, left_max - pd.Timedelta(days=1))
-                        cand = rd + pd.Timedelta(days=step)
-                        cand = min(max(cand, left_min), left_max)
-                        if op == ">" and cand <= rd and rd < left_max:
-                            cand = rd + pd.Timedelta(days=1)
-                    else:
-                        min_gap = 1 if op == "<" else 0
-                        upper = min(left_max, rd - pd.Timedelta(days=min_gap))
-                        if left_min <= upper:
-                            span = max(int((upper - left_min).days), 0)
-                            off = int(rng.integers(0, span + 1))
-                            cand = left_min + pd.Timedelta(days=off)
-                        else:
-                            cand = rd - pd.Timedelta(days=min_gap)
-                            cand = min(max(cand, left_min), left_max)
-                    new_left_dates.append(cand.strftime("%Y-%m-%d"))
-                    new_right_dates.append(rd.strftime("%Y-%m-%d"))
-
-                df[left] = new_left_dates
-                df[right] = new_right_dates
-            else:
-                l_num = pd.to_numeric(df[left], errors="coerce")
-                r_num = pd.to_numeric(df[right], errors="coerce")
-                if not l_num.isna().any() and not r_num.isna().any():
-                    left_fc = fc_map.get(left, {})
-                    is_int_l = left_fc.get("is_int", pd.api.types.is_integer_dtype(df[left]))
-                    lo_b = left_fc.get("min")
-                    hi_b = left_fc.get("max")
-                    adjusted = []
-                    for lv, rv in zip(l_num, r_num):
-                        val = float(lv)
-                        rval = float(rv)
-                        delta = 1.0 if is_int_l else max(abs(rval) * 0.05, 0.01)
-                        if op == ">" and val <= rval:
-                            val = rval + delta
-                        elif op == ">=" and val < rval:
-                            val = rval
-                        elif op == "<" and val >= rval:
-                            val = rval - delta
-                        elif op == "<=" and val > rval:
-                            val = rval
-                        if lo_b is not None:
-                            val = max(val, float(lo_b))
-                        if hi_b is not None:
-                            val = min(val, float(hi_b))
-                        adjusted.append(int(round(val)) if is_int_l else round(val, 2))
-                    df[left] = adjusted
+        if cross_rules:
+            df = GenerationAgent._enforce_cross_column_rules(df, cross_rules, fc_map, rng)
 
         # 5. Realistic correlation pass (e.g. room_type + stay length -> total_amount within bounds)
         if "room_type" in df.columns and "total_amount" in df.columns:

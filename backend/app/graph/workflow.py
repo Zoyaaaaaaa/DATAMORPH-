@@ -133,6 +133,7 @@ def build_graph(
     })
     builder.add_conditional_edges("privacy", route_after_privacy, {
         "report": "report",
+        "finalize_with_warnings": "finalize_with_warnings",
     })
     builder.add_edge("report", END)
     builder.add_edge("finalize_with_warnings", END)

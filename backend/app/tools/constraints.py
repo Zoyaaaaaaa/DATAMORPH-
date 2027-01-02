@@ -1060,6 +1060,17 @@ def extract_conditional_rules(
                 if not when_preds and then_preds:
                     target_c = then_preds[0]["column"]
                     cond = _extract_prefix_enum_condition(w_cand, target_c, enum_index)
+                    if not cond:
+                        w_mentions = _column_mentions(w_cand, columns, include_plural=True)
+                        if w_mentions and w_mentions[-1][0] > 0:
+                            w_col = w_mentions[-1][2]
+                            w_prefix = w_cand[:w_mentions[-1][0]].strip()
+                            w_allowed = (fc_map.get(w_col) or {}).get("allowed_values")
+                            w_vals = _canonicalize_enum_rhs(w_prefix, w_allowed)
+                            if len(w_vals) == 1:
+                                cond = {"column": w_col, "op": "==", "value": w_vals[0]}
+                            elif len(w_vals) > 1:
+                                cond = {"column": w_col, "op": "in", "value": w_vals}
                     if cond:
                         when_preds = [cond]
 
